@@ -3,16 +3,46 @@ param(
     [switch]$Check,
     [switch]$DryRun,
     [switch]$NoRestart,
+    [switch]$YouTubeOnly,
+    [switch]$DiscordOnly,
+    [switch]$AutoHeal,
+    [switch]$InstallTask,
+    [switch]$RemoveTask,
     [string]$ZapretDir
 )
 
 $ErrorActionPreference = 'Stop'
 
-$scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if ($YouTubeOnly -and $DiscordOnly) {
+    throw 'Cannot use -YouTubeOnly and -DiscordOnly together.'
+}
+
+$scriptPath = $MyInvocation.MyCommand.Path
+$scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $scriptPath }
 $hostsPath  = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $beginMark  = '# >>> ytimg-fix begin'
 $endMark    = '# <<< ytimg-fix end'
-$ytimgHosts = @('i.ytimg.com', 'i1.ytimg.com', 'i4.ytimg.com', 'i9.ytimg.com')
+$taskName   = 'ZapretMediaFixAutoHeal'
+
+$ytCoreHosts = @('i.ytimg.com', 'i1.ytimg.com', 'i4.ytimg.com', 'i9.ytimg.com')
+$ytOptionalChecks = @(
+    @('yt3.ggpht.com', 'https://yt3.ggpht.com/favicon.ico'),
+    @('yt4.ggpht.com', 'https://yt4.ggpht.com/favicon.ico'),
+    @('yt3.googleusercontent.com', 'https://yt3.googleusercontent.com/favicon.ico'),
+    @('s.ytimg.com', 'https://s.ytimg.com/yts/img/favicon-vfl8qSV2F.ico'),
+    @('i2.ytimg.com', 'https://i2.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg'),
+    @('i3.ytimg.com', 'https://i3.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg')
+)
+$discordHosts = @(
+    'media.discordapp.net',
+    'cdn.discordapp.com',
+    'images-ext-1.discordapp.net',
+    'images-ext-2.discordapp.net',
+    'discord.com',
+    'canary.discord.com',
+    'ptb.discord.com',
+    'updates.discord.com'
+)
 
 function Remove-FixBlock {
     param([string[]]$Lines)
@@ -90,70 +120,156 @@ function Get-DomainIPv4s {
     }
 }
 
-function Test-YtimgIp {
-    param([string]$Ip)
-    $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
-    if ($curl) {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $code = & $curl.Source -4 -I --connect-timeout 2 --max-time 3 -s --resolve "i.ytimg.com:443:$Ip" -o NUL -w "%{http_code}" "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg" 2>$null
-            return ($LASTEXITCODE -eq 0 -and "$code".Trim() -eq '200')
-        } finally {
-            $ErrorActionPreference = $prevEap
+function Merge-UniqueIps {
+    param([string[]]$RawIps)
+    $list = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object System.Collections.Generic.HashSet[string]
+    foreach ($ip in $RawIps) {
+        if (-not [string]::IsNullOrWhiteSpace($ip)) {
+            $trimmed = $ip.Trim()
+            if ($seen.Add($trimmed)) {
+                $list.Add($trimmed)
+            }
         }
     }
-
-    $c = New-Object System.Net.Sockets.TcpClient
-    try {
-        $ar = $c.BeginConnect($Ip, 443, $null, $null)
-        return ($ar.AsyncWaitHandle.WaitOne(2500) -and $c.Connected)
-    } catch {
-        return $false
-    } finally {
-        $c.Close()
-    }
+    return ,($list.ToArray())
 }
 
-function Test-Thumbnails {
+function Invoke-CurlCheck {
+    param(
+        [string]$Url,
+        [int]$MinBytes = 0,
+        [switch]$HeadOnly,
+        [string[]]$AcceptedCodes = @('200'),
+        [int]$MaxTimeSec = 5
+    )
     $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
     if (-not $curl) {
-        Write-Warning 'curl.exe not found; skipping HTTP verification.'
-        return $true
+        return [PSCustomObject]@{ Ok = $false; Code = '000'; Ip = '-'; Bytes = 0; TimeSec = 0.0; Missing = $true }
     }
 
-    $urls = @(
-        'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
-        'https://i.ytimg.com/vi_webp/dQw4w9WgXcQ/mqdefault.webp',
-        'https://i1.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
-        'https://i4.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
-        'https://i9.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg'
-    )
+    $args = @('-4', '--connect-timeout', '3', '--max-time', "$MaxTimeSec", '-s', '-o', 'NUL', '-w', '%{http_code} %{remote_ip} %{size_download} %{time_total}')
+    if ($HeadOnly) {
+        $args = @('-I') + $args
+    }
+    $args += $Url
 
-    $allOk = $true
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        foreach ($u in $urls) {
-            $res = & $curl.Source -I --connect-timeout 3 --max-time 5 -s -o NUL -w "%{http_code} %{remote_ip} %{time_total}" $u 2>$null
-            $parts = ("$res".Trim() -split '\s+')
-            $code = if ($parts.Count -ge 1) { $parts[0] } else { '000' }
-            $ip   = if ($parts.Count -ge 2) { $parts[1] } else { '-' }
-            $sec  = if ($parts.Count -ge 3) { $parts[2] } else { '-' }
-            if ($LASTEXITCODE -eq 0 -and $code -eq '200') {
-                Write-Host "  [OK]   $u -> HTTP $code ($ip, ${sec}s)" -ForegroundColor Green
-            } else {
-                Write-Host "  [FAIL] $u -> HTTP $code ($ip, ${sec}s)" -ForegroundColor Red
-                $allOk = $false
-            }
-        }
+        $raw = & $curl.Source @args 2>$null
+        $exit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
-    return $allOk
+
+    $parts = ("$raw".Trim() -split '\s+')
+    $code  = if ($parts.Count -ge 1) { $parts[0] } else { '000' }
+    $ip    = if ($parts.Count -ge 2) { $parts[1] } else { '-' }
+    $bytes = [long]0
+    $sec   = [double]0.0
+    if ($parts.Count -ge 3) { [void][long]::TryParse($parts[2], [ref]$bytes) }
+    if ($parts.Count -ge 4) { [void][double]::TryParse($parts[3], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec) }
+
+    $ok = ($exit -eq 0 -and ($AcceptedCodes -contains $code) -and $bytes -ge $MinBytes)
+    return [PSCustomObject]@{ Ok = $ok; Code = $code; Ip = $ip; Bytes = $bytes; TimeSec = $sec; Missing = $false }
 }
 
-function Write-HostsAscii {
+function Find-FastestIp {
+    param(
+        [string[]]$Candidates,
+        [string]$TestHost,
+        [string]$TestUrl,
+        [int]$MinBytes = 1000,
+        [int]$MaxConcurrency = 8,
+        [int]$MaxTimeSec = 4
+    )
+    $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
+    if (-not $curl) {
+        foreach ($ip in $Candidates) {
+            $c = New-Object System.Net.Sockets.TcpClient
+            try {
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                $ar = $c.BeginConnect($ip, 443, $null, $null)
+                if ($ar.AsyncWaitHandle.WaitOne(2500) -and $c.Connected) {
+                    $sw.Stop()
+                    $sec = [math]::Round($sw.Elapsed.TotalSeconds, 3)
+                    Write-Host "  $ip -> TCP 443 OK (${sec}s)" -ForegroundColor Green
+                    return [PSCustomObject]@{ Ip = $ip; TimeSec = $sec; Bytes = 0 }
+                }
+            } catch {} finally { $c.Close() }
+            Write-Host "  $ip -> failed" -ForegroundColor DarkGray
+        }
+        return $null
+    }
+
+    $pool = [runspacefactory]::CreateRunspacePool(1, $MaxConcurrency)
+    $pool.Open()
+    $jobs = @()
+
+    $workerScript = {
+        param($CurlPath, $Ip, $HostHeader, $Url, $MinSize, $TimeoutSec)
+        $ErrorActionPreference = 'Continue'
+        $raw = & $CurlPath -4 --connect-timeout 2 --max-time $TimeoutSec -s --resolve "${HostHeader}:443:${Ip}" -o NUL -w "%{http_code} %{size_download} %{time_total}" $Url 2>$null
+        $exit = $LASTEXITCODE
+        $parts = ("$raw".Trim() -split '\s+')
+        $code  = if ($parts.Count -ge 1) { $parts[0] } else { '000' }
+        $bytes = [long]0
+        $sec   = [double]999.0
+        if ($parts.Count -ge 2) { [void][long]::TryParse($parts[1], [ref]$bytes) }
+        if ($parts.Count -ge 3) { [void][double]::TryParse($parts[2], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec) }
+        $ok = ($exit -eq 0 -and $code -eq '200' -and $bytes -ge $MinSize)
+        return [PSCustomObject]@{
+            Ip      = $Ip
+            Ok      = $ok
+            Code    = $code
+            Bytes   = $bytes
+            TimeSec = $sec
+        }
+    }
+
+    try {
+        foreach ($ip in $Candidates) {
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($workerScript).AddArgument($curl.Source).AddArgument($ip).AddArgument($TestHost).AddArgument($TestUrl).AddArgument($MinBytes).AddArgument($MaxTimeSec)
+            $jobs += [PSCustomObject]@{ Pipe = $ps; Handle = $ps.BeginInvoke() }
+        }
+
+        $results = @()
+        foreach ($j in $jobs) {
+            try {
+                $res = $j.Pipe.EndInvoke($j.Handle)
+                if ($res) { $results += $res }
+            } catch {
+                # ignore individual probe failure
+            } finally {
+                $j.Pipe.Dispose()
+            }
+        }
+    } finally {
+        $pool.Close()
+        $pool.Dispose()
+    }
+
+    $working = @()
+    foreach ($r in $results) {
+        if ($r.Ok) {
+            $ms = [int][math]::Round($r.TimeSec * 1000)
+            $kb = [int][math]::Round($r.Bytes / 1024)
+            Write-Host "  $($r.Ip) -> OK (${ms} ms, ${kb} KB)" -ForegroundColor Green
+            $working += $r
+        } else {
+            Write-Host "  $($r.Ip) -> failed (HTTP $($r.Code))" -ForegroundColor DarkGray
+        }
+    }
+
+    if ($working.Count -eq 0) { return $null }
+    $best = $working | Sort-Object TimeSec | Select-Object -First 1
+    return $best
+}
+
+function Write-AsciiLines {
     param([string]$Path, [string[]]$Lines)
     $item = Get-Item -Path $Path -Force
     $wasReadOnly = $item.IsReadOnly
@@ -169,21 +285,217 @@ function Write-HostsAscii {
     }
 }
 
+function Invoke-Diagnostics {
+    param([string]$DetectedZapretRoot)
+
+    Write-Host ''
+    Write-Host 'Diagnostics:' -ForegroundColor Cyan
+
+    $chromiumBrowsers = @(
+        @('Google Chrome',   "$env:LOCALAPPDATA\Google\Chrome\User Data\Local State"),
+        @('Microsoft Edge',  "$env:LOCALAPPDATA\Microsoft\Edge\User Data\Local State"),
+        @('Brave',           "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\User Data\Local State"),
+        @('Yandex Browser',  "$env:LOCALAPPDATA\Yandex\YandexBrowser\User Data\Local State"),
+        @('Opera',           "$env:APPDATA\Opera Software\Opera Stable\Local State")
+    )
+    $dohWarnings = 0
+    foreach ($b in $chromiumBrowsers) {
+        $bName = $b[0]; $bPath = $b[1]
+        if (Test-Path $bPath) {
+            try {
+                $json = Get-Content -Path $bPath -Raw -ErrorAction Stop | ConvertFrom-Json
+                $doh = $json.dns_over_https
+                if ($doh -and ($doh.mode -eq 'secure' -or -not [string]::IsNullOrWhiteSpace($doh.templates))) {
+                    Write-Warning "  [$bName] Custom Secure DNS (DoH) is active (mode=$($doh.mode)). Browsers with custom DoH bypass Windows hosts! Switch Secure DNS to OS/provider default if images still fail."
+                    $dohWarnings++
+                }
+            } catch {}
+        }
+    }
+
+    $ffProfiles = "$env:APPDATA\Mozilla\Firefox\Profiles"
+    if (Test-Path $ffProfiles) {
+        $prefsFiles = Get-ChildItem -Path $ffProfiles -Filter 'prefs.js' -Recurse -ErrorAction SilentlyContinue
+        foreach ($pf in $prefsFiles) {
+            try {
+                $content = Get-Content -Path $pf.FullName -Raw -ErrorAction SilentlyContinue
+                if ($content -match 'network\.trr\.mode",\s*(2|3)') {
+                    Write-Warning "  [Firefox] DoH (network.trr.mode=$($Matches[1])) is enabled in $($pf.Directory.Name). It may bypass Windows hosts."
+                    $dohWarnings++
+                }
+            } catch {}
+        }
+    }
+    if ($dohWarnings -eq 0) {
+        Write-Host '  [OK]   No custom browser Secure DNS (DoH) overrides detected.' -ForegroundColor Green
+    }
+
+    try {
+        $upAdapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }
+        $v6Enabled = $false
+        foreach ($ad in $upAdapters) {
+            $b = Get-NetAdapterBinding -Name $ad.Name -ComponentID 'ms_tcpip6' -ErrorAction SilentlyContinue
+            if ($b -and $b.Enabled) { $v6Enabled = $true; break }
+        }
+        if ($v6Enabled) {
+            $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
+            if ($curl) {
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $v6Code = & $curl.Source -6 -I --connect-timeout 2 --max-time 2 -s -o NUL -w '%{http_code}' 'https://www.google.com/' 2>$null
+                    $v6Ok = ($LASTEXITCODE -eq 0 -and "$v6Code".Trim() -eq '200')
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
+                if (-not $v6Ok) {
+                    Write-Host '  [INFO] IPv6 is enabled on network adapter(s) but IPv6 internet seems unreachable. If images stall in browser, uncheck IPv6 in ncpa.cpl.' -ForegroundColor Yellow
+                } else {
+                    Write-Host '  [OK]   IPv6 connectivity works.' -ForegroundColor Green
+                }
+            }
+        }
+    } catch {}
+
+    $svc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+    $winwsProc = Get-Process -Name 'winws2', 'winws' -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -eq 'Running') {
+        Write-Host '  [OK]   zapret service is Running.' -ForegroundColor Green
+    } elseif ($winwsProc) {
+        Write-Host '  [INFO] zapret is running via .bat process (not Windows service). Restart its window manually after changes.' -ForegroundColor Yellow
+    } else {
+        Write-Host '  [WARN] zapret does not appear to be running right now.' -ForegroundColor Yellow
+    }
+
+    if ($DetectedZapretRoot) {
+        $listsDir = Join-Path $DetectedZapretRoot 'lists'
+        $combined = ''
+        foreach ($lf in @('list-google.txt', 'list-general.txt', 'list-general-user.txt')) {
+            $lp = Join-Path $listsDir $lf
+            if (Test-Path $lp) {
+                $combined += "`n" + (Get-Content -Path $lp -Raw -ErrorAction SilentlyContinue)
+            }
+        }
+        if ($combined -notmatch 'ytimg\.com') {
+            Write-Warning "  ytimg.com was not found in zapret hostlists ($listsDir). Consider adding ytimg.com to list-general-user.txt."
+        }
+        if ($combined -notmatch 'discordapp\.net' -and $combined -notmatch 'discord\.com') {
+            Write-Warning "  discord domains were not found in zapret hostlists ($listsDir)."
+        }
+    }
+}
+
+function Test-MediaEndpoints {
+    param(
+        [string[]]$YouTubeHostsToCheck = @('i.ytimg.com', 'i1.ytimg.com', 'i4.ytimg.com', 'i9.ytimg.com'),
+        [switch]$SkipYouTube,
+        [switch]$SkipDiscord
+    )
+
+    $allOk = $true
+    if (-not $SkipYouTube) {
+        $ytTests = @(
+            @('https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg', 1000),
+            @('https://i.ytimg.com/vi_webp/dQw4w9WgXcQ/mqdefault.webp', 1000)
+        )
+        foreach ($h in $YouTubeHostsToCheck) {
+            if ($h -eq 'i.ytimg.com') { continue }
+            if ($h -like '*.ggpht.com' -or $h -like '*.googleusercontent.com') {
+                $ytTests += ,@("https://$h/favicon.ico", 100)
+            } elseif ($h -eq 's.ytimg.com') {
+                $ytTests += ,@('https://s.ytimg.com/yts/img/favicon-vfl8qSV2F.ico', 100)
+            } else {
+                $ytTests += ,@("https://$h/vi/dQw4w9WgXcQ/mqdefault.jpg", 1000)
+            }
+        }
+
+        foreach ($t in $ytTests) {
+            $u = $t[0]; $minB = $t[1]
+            $r = Invoke-CurlCheck -Url $u -MinBytes $minB -AcceptedCodes @('200') -MaxTimeSec 5
+            if ($r.Ok) {
+                $kb = [math]::Round($r.Bytes / 1024, 1)
+                Write-Host "  [OK]   $u -> HTTP $($r.Code) ($($r.Ip), ${kb} KB, $($r.TimeSec)s)" -ForegroundColor Green
+            } else {
+                Write-Host "  [FAIL] $u -> HTTP $($r.Code) ($($r.Ip), $($r.Bytes) B, $($r.TimeSec)s)" -ForegroundColor Red
+                $allOk = $false
+            }
+        }
+    }
+
+    if (-not $SkipDiscord) {
+        $rMedia = Invoke-CurlCheck -Url 'https://media.discordapp.net/assets/og_img_discord_home.png' -MinBytes 100000 -AcceptedCodes @('200') -MaxTimeSec 6
+        $rCdn   = Invoke-CurlCheck -Url 'https://cdn.discordapp.com/assets/og_img_discord_home.png' -MinBytes 100000 -AcceptedCodes @('200') -MaxTimeSec 6
+        $rExt1  = Invoke-CurlCheck -Url 'https://images-ext-1.discordapp.net/' -HeadOnly -MinBytes 0 -AcceptedCodes @('200', '401', '403', '404') -MaxTimeSec 5
+        $rApi   = Invoke-CurlCheck -Url 'https://discord.com/api/v9/experiments' -MinBytes 100 -AcceptedCodes @('200') -MaxTimeSec 5
+
+        $dcResults = @(
+            @('https://media.discordapp.net/assets/og_img_discord_home.png', $rMedia, $true),
+            @('https://cdn.discordapp.com/assets/og_img_discord_home.png',   $rCdn,   $true),
+            @('https://images-ext-1.discordapp.net/',                        $rExt1,  $false),
+            @('https://discord.com/api/v9/experiments',                      $rApi,   $true)
+        )
+        foreach ($item in $dcResults) {
+            $u = $item[0]; $r = $item[1]; $showKb = $item[2]
+            if ($r.Ok) {
+                $sizeStr = if ($showKb) { "$([math]::Round($r.Bytes / 1024, 1)) KB, " } else { '' }
+                Write-Host "  [OK]   $u -> HTTP $($r.Code) ($($r.Ip), ${sizeStr}$($r.TimeSec)s)" -ForegroundColor Green
+            } else {
+                Write-Host "  [FAIL] $u -> HTTP $($r.Code) ($($r.Ip), $($r.Bytes) B, $($r.TimeSec)s)" -ForegroundColor Red
+                $allOk = $false
+            }
+        }
+    }
+
+    return $allOk
+}
+
 if (-not (Test-Path $hostsPath)) {
     throw "hosts file not found: $hostsPath"
 }
 
+if ($InstallTask) {
+    $psExe = (Get-Process -Id $PID).Path
+    $cmd = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptPath`" -AutoHeal"
+    & schtasks.exe /Create /TN $taskName /SC ONLOGON /RL HIGHEST /F /TR $cmd
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to create scheduled task $taskName"
+    }
+    Write-Host "Scheduled task '$taskName' installed (runs at logon to auto-heal broken media IPs)." -ForegroundColor Green
+    exit 0
+}
+
+if ($RemoveTask) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & schtasks.exe /Delete /TN $taskName /F 2>$null
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    Write-Host "Scheduled task '$taskName' removed (if it existed)."
+    exit 0
+}
+
 if ($Check) {
     $zapretRoot = Find-ZapretRoot
-    $svc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
     $hasBlock = (Get-Content -Path $hostsPath -ErrorAction SilentlyContinue) -contains $beginMark
-
     Write-Host "Zapret folder : $(if ($zapretRoot) { $zapretRoot } else { 'not detected' })"
-    Write-Host "Zapret service: $(if ($svc) { $svc.Status } else { 'not installed' })"
     Write-Host "hosts block   : $(if ($hasBlock) { 'present' } else { 'absent' })"
-    Write-Host 'Checking YouTube thumbnail URLs...'
-    $ok = Test-Thumbnails
+    Write-Host ''
+    Write-Host 'Checking YouTube & Discord media endpoints...'
+    $ok = Test-MediaEndpoints -SkipYouTube:$DiscordOnly -SkipDiscord:$YouTubeOnly
+    Invoke-Diagnostics -DetectedZapretRoot $zapretRoot
     if ($ok) { exit 0 } else { exit 1 }
+}
+
+if ($AutoHeal) {
+    $ytOk = Invoke-CurlCheck -Url 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg' -MinBytes 1000 -AcceptedCodes @('200') -MaxTimeSec 4
+    $dcOk = Invoke-CurlCheck -Url 'https://media.discordapp.net/assets/og_img_discord_home.png' -MinBytes 100000 -AcceptedCodes @('200') -MaxTimeSec 5
+    if ($ytOk.Ok -and $dcOk.Ok) {
+        Write-Host 'AutoHeal check: YouTube & Discord media are healthy. Nothing to change.'
+        exit 0
+    }
+    Write-Host 'AutoHeal check detected broken media endpoint(s); refreshing fix...'
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -196,14 +508,19 @@ if ($Remove) {
     }
     Copy-Item -Path $hostsPath -Destination "$hostsPath.bak-$stamp"
     Write-Host "hosts backup: $hostsPath.bak-$stamp"
-    Write-HostsAscii -Path $hostsPath -Lines $cur
+    Write-AsciiLines -Path $hostsPath -Lines $cur
     ipconfig /flushdns | Out-Null
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null } finally { $ErrorActionPreference = $prevEap }
+
     Write-Host 'ytimg-fix block removed from hosts and DNS cache flushed.'
     Write-Host 'Note: lists\ipset-all.txt was not modified (restore from ipset-all.txt.bak-* if needed).'
     exit 0
 }
 
-Write-Host '[1/5] Detecting zapret...'
+Write-Host '[1/6] Detecting zapret...'
 $zapretRoot = Find-ZapretRoot
 if ($zapretRoot) {
     Write-Host "  Found zapret: $zapretRoot"
@@ -211,84 +528,105 @@ if ($zapretRoot) {
     Write-Warning '  zapret folder was not auto-detected. hosts will still be updated, but ipset-all.txt will be skipped (pass -ZapretDir or put script in zapret root).'
 }
 
-Write-Host '[2/5] Searching for a working IPv4 for YouTube thumbnails...'
-$ytimgDns = Get-DomainIPv4s -Domain 'i.ytimg.com'
-$ytDns    = Get-DomainIPv4s -Domain 'www.youtube.com'
-$imgDns   = Get-DomainIPv4s -Domain 'img.youtube.com'
-$ggphtDns = Get-DomainIPv4s -Domain 'yt3.ggpht.com'
-$fallback = @('142.251.155.4', '142.251.153.4', '173.194.73.119', '173.194.222.132', '64.233.165.119', '74.125.131.119')
+$ytSelected = $null
+$ytHostsToFix = @()
+if (-not $DiscordOnly) {
+    Write-Host '[2/6] Finding fastest IPv4 for YouTube thumbnails/media (parallel)...'
+    $ytDns    = Get-DomainIPv4s -Domain 'www.youtube.com'
+    $ytimgDns = Get-DomainIPv4s -Domain 'i.ytimg.com'
+    $imgDns   = Get-DomainIPv4s -Domain 'img.youtube.com'
+    $ggphtDns = Get-DomainIPv4s -Domain 'yt3.ggpht.com'
+    $ytFallbacks = @('142.251.155.4', '142.251.153.4', '142.251.154.13', '173.194.73.119', '173.194.222.132', '64.233.165.119', '74.125.131.119')
 
-$ytimgHead = @($ytimgDns | Select-Object -First 2)
-$ytimgTail = @($ytimgDns | Select-Object -Skip 2)
-
-$rawCandidates = @()
-$rawCandidates += $ytimgHead
-$rawCandidates += $ytDns
-$rawCandidates += $ytimgTail
-$rawCandidates += $imgDns
-$rawCandidates += $ggphtDns
-$rawCandidates += $fallback
-
-$candidates = New-Object System.Collections.Generic.List[string]
-$seen = New-Object System.Collections.Generic.HashSet[string]
-foreach ($ip in $rawCandidates) {
-    if (-not [string]::IsNullOrWhiteSpace($ip) -and $seen.Add($ip.Trim())) {
-        $candidates.Add($ip.Trim())
+    $ytCandidates = Merge-UniqueIps -RawIps ($ytDns + ($ytimgDns | Select-Object -First 4) + $imgDns + $ggphtDns + $ytFallbacks)
+    $bestYt = Find-FastestIp -Candidates $ytCandidates -TestHost 'i.ytimg.com' -TestUrl 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg' -MinBytes 1000
+    if (-not $bestYt) {
+        throw 'No working IPv4 found for YouTube thumbnails (i.ytimg.com).'
     }
-}
+    $ytSelected = $bestYt.Ip
+    $ytHostsToFix = @($ytCoreHosts)
 
-$good = $null
-foreach ($ip in $candidates) {
-    Write-Host -NoNewline "  Checking $ip... "
-    if (Test-YtimgIp -Ip $ip) {
-        Write-Host 'OK (HTTP 200)' -ForegroundColor Green
-        $good = $ip
-        break
-    } else {
-        Write-Host 'failed' -ForegroundColor DarkGray
+    Write-Host '  Checking optional YouTube avatar/asset hosts...'
+    foreach ($pair in $ytOptionalChecks) {
+        $optHost = $pair[0]; $optUrl = $pair[1]
+        $optRes = Invoke-CurlCheck -Url $optUrl -MinBytes 100 -AcceptedCodes @('200') -MaxTimeSec 3
+        if (-not $optRes.Ok) {
+            Write-Host "    $optHost is unreachable -> will add to hosts" -ForegroundColor Yellow
+            $ytHostsToFix += $optHost
+        }
     }
+    Write-Host "  Selected YouTube IP: $ytSelected ($([int][math]::Round($bestYt.TimeSec * 1000)) ms)" -ForegroundColor Cyan
+} else {
+    Write-Host '[2/6] Skipping YouTube (-DiscordOnly).'
 }
 
-if (-not $good) {
-    throw 'No working IPv4 found that returns HTTP 200 for i.ytimg.com. Check your internet/zapret connection.'
+$discordSelected = $null
+if (-not $YouTubeOnly) {
+    Write-Host '[3/6] Finding fastest IPv4 for Discord media (parallel, >100KB check)...'
+    $dcPool = @('162.159.133.233', '162.159.128.233', '162.159.135.233', '162.159.134.233', '162.159.138.232', '162.159.137.232', '162.159.135.232', '162.159.136.232')
+    $dcCdnDns = Get-DomainIPv4s -Domain 'cdn.discordapp.com'
+    $dcMainDns = Get-DomainIPv4s -Domain 'discord.com'
+    $dcCandidates = Merge-UniqueIps -RawIps ($dcPool + $dcCdnDns + $dcMainDns)
+
+    $bestDc = Find-FastestIp -Candidates $dcCandidates -TestHost 'media.discordapp.net' -TestUrl 'https://media.discordapp.net/assets/og_img_discord_home.png' -MinBytes 100000 -MaxTimeSec 5
+    if (-not $bestDc) {
+        throw 'No working IPv4 found for Discord media (media.discordapp.net).'
+    }
+    $discordSelected = $bestDc.Ip
+    Write-Host "  Selected Discord IP: $discordSelected ($([int][math]::Round($bestDc.TimeSec * 1000)) ms)" -ForegroundColor Cyan
+} else {
+    Write-Host '[3/6] Skipping Discord (-YouTubeOnly).'
 }
 
-$block = @($beginMark) + ($ytimgHosts | ForEach-Object { "$good $_" }) + @($endMark)
+$block = @($beginMark)
+if ($ytSelected) {
+    foreach ($h in $ytHostsToFix) { $block += "$ytSelected $h" }
+}
+if ($discordSelected) {
+    foreach ($h in $discordHosts) { $block += "$discordSelected $h" }
+}
+$block += $endMark
+
+$ipsToAdd = @()
+if ($ytSelected)      { $ipsToAdd += $ytSelected }
+if ($discordSelected) { $ipsToAdd += $discordSelected }
 
 if ($DryRun) {
     Write-Host ''
-    Write-Host '[DryRun] Selected IP and planned changes (no files were modified):' -ForegroundColor Cyan
+    Write-Host '[DryRun] Planned changes (no files were modified):' -ForegroundColor Cyan
     Write-Host "  hosts ($hostsPath):"
     foreach ($line in $block) { Write-Host "    $line" }
     if ($zapretRoot) {
         $ipsetPath = Join-Path $zapretRoot 'lists\ipset-all.txt'
-        $txt = @(Get-Content -Path $ipsetPath -ErrorAction SilentlyContinue)
-        if ($txt -contains $good) {
-            Write-Host "  ipset-all.txt ($ipsetPath): $good already present"
+        $txt = @(Get-Content -Path $ipsetPath -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $missing = @($ipsToAdd | Where-Object { $txt -notcontains $_ })
+        if ($missing.Count -gt 0) {
+            Write-Host "  ipset-all.txt ($ipsetPath): would append $($missing -join ', ')"
         } else {
-            Write-Host "  ipset-all.txt ($ipsetPath): would append $good"
+            Write-Host "  ipset-all.txt ($ipsetPath): all selected IPs already present"
         }
     }
     exit 0
 }
 
-Write-Host '[3/5] Updating hosts...'
+Write-Host '[4/6] Updating hosts...'
 Copy-Item -Path $hostsPath -Destination "$hostsPath.bak-$stamp"
 Write-Host "  Backup: $hostsPath.bak-$stamp"
 $cur = Remove-FixBlock -Lines (Get-Content -Path $hostsPath)
-Write-HostsAscii -Path $hostsPath -Lines ($cur + $block)
-Write-Host "  Added $good for: $($ytimgHosts -join ', ')"
+Write-AsciiLines -Path $hostsPath -Lines ($cur + $block)
+Write-Host "  hosts updated ($($block.Count - 2) entries)."
 
-Write-Host '[4/5] Updating ipset-all.txt & flushing DNS...'
+Write-Host '[5/6] Updating ipset-all.txt, flushing DNS & restarting zapret...'
 if ($zapretRoot) {
     $ipsetPath = Join-Path $zapretRoot 'lists\ipset-all.txt'
-    $txt = @(Get-Content -Path $ipsetPath | Where-Object { $_ -ne '' })
-    if ($txt -notcontains $good) {
+    $txt = @(Get-Content -Path $ipsetPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $missing = @($ipsToAdd | Where-Object { $txt -notcontains $_ })
+    if ($missing.Count -gt 0) {
         Copy-Item -Path $ipsetPath -Destination "$ipsetPath.bak-$stamp"
-        Write-HostsAscii -Path $ipsetPath -Lines ($txt + $good)
-        Write-Host "  Added $good to $ipsetPath (backup: $ipsetPath.bak-$stamp)"
+        Write-AsciiLines -Path $ipsetPath -Lines ($txt + $missing)
+        Write-Host "  Added to ipset-all.txt: $($missing -join ', ') (backup: $ipsetPath.bak-$stamp)"
     } else {
-        Write-Host "  $good is already in $ipsetPath"
+        Write-Host "  Selected IPs already in $ipsetPath"
     }
 } else {
     Write-Host '  Skipped ipset-all.txt (zapret folder not detected).'
@@ -305,11 +643,13 @@ if (-not $NoRestart) {
     }
 }
 
-Write-Host '[5/5] Verifying thumbnails...'
-$verified = Test-Thumbnails
+Write-Host '[6/6] Verifying YouTube & Discord media...'
+$verified = Test-MediaEndpoints -YouTubeHostsToCheck $ytHostsToFix -SkipYouTube:$DiscordOnly -SkipDiscord:$YouTubeOnly
+Invoke-Diagnostics -DetectedZapretRoot $zapretRoot
+
 Write-Host ''
 if ($verified) {
-    Write-Host 'Done! Open YouTube and refresh the page with Ctrl+F5.' -ForegroundColor Green
+    Write-Host 'Done! Refresh YouTube with Ctrl+F5 and Discord with Ctrl+R (or restart Discord from tray).' -ForegroundColor Green
 } else {
-    Write-Warning 'Some thumbnail checks failed. If you use a browser with custom Secure DNS (DoH), switch it to OS default and retry.'
+    Write-Warning 'Some checks failed. Review Diagnostics above (especially browser Secure DNS / DoH).'
 }

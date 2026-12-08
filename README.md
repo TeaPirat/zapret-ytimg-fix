@@ -1,16 +1,19 @@
 # zapret-ytimg-fix
 
-Фикс в **один клик** для проблемы, когда при работающем [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) сам YouTube и видео открываются, а **превью роликов не грузятся**.
+Фикс в **один клик** для проблем с загрузкой медиа при использовании [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube):
+- **YouTube**: не грузятся превью роликов (а у части провайдеров — и аватарки каналов);
+- **Discord**: картинки/вложения не грузятся или отображаются сильно размытыми (вечные заглушки).
 
-> Подходит для Windows 10/11 (PowerShell 5.1+, без сторонних утилит). Форк идеи [grusss111-ux/zapret-ytimg-fix](https://github.com/grusss111-ux/zapret-ytimg-fix) с автоматическим подбором реально рабочего IP по HTTPS, автопоиском папки zapret и поддержкой всех проблемных поддоменов `ytimg`.
+> Windows 10/11, PowerShell 5.1+, без сторонних утилит. Основан на идее [grusss111-ux/zapret-ytimg-fix](https://github.com/grusss111-ux/zapret-ytimg-fix), переработан для параллельного поиска быстрейших рабочих IPv4, поддержки Discord-медиа и полной автодиагностики.
 
 ---
 
-## В чём причина
+## В чём причина проблем
 
-Превью роликов загружаются с отдельных доменов `i.ytimg.com`, `i1.ytimg.com`, `i4.ytimg.com`, `i9.ytimg.com`.
-Во многих регионах DNS отдаёт для них IP-адреса (например, пул `142.251.144-149.6`, `192.178.40-41.6`), которые блокируются на уровне TCP/IP ещё до начала TLS-рукопожатия — поэтому обычный обход DPI на них не срабатывает.
-При этом другие фронтенд-серверы Google (в том числе IP от `www.youtube.com`) продолжают отдавать те же превью с кодом `HTTP 200 OK`.
+- **YouTube (`i.ytimg.com`, `i1/i4/i9.ytimg.com`)**: DNS часто отдаёт IP-адреса, заблокированные на уровне TCP/IP ещё до TLS-рукопожатия — обход DPI на них не срабатывает.
+- **Discord (`media.discordapp.net`, `cdn.discordapp.com`, `images-ext-1/2.discordapp.net`)**: часть адресов Cloudflare (особенно пул `.232`) и QUIC (`HTTP/3`) сильно троттлятся или не отдают файлы целиком — в клиенте видны только размытые превью-заглушки. А встроенный пункт `Update Hosts File` в `service.bat` только открывает Блокнот и требует ручного копирования.
+
+При этом другие рабочие фронтенд-IP Google и Cloudflare стабильно отдают полные файлы без ошибок.
 
 ---
 
@@ -18,43 +21,40 @@
 
 1. Перейдите в раздел **Releases** (справа на странице репозитория), откройте последний релиз и скачайте ZIP-архив из блока **Assets** (или нажмите **Code → Download ZIP**). Распакуйте в любую папку (можно прямо в папку `zapret`, но не обязательно — скрипт найдёт её сам).
 2. Нажмите два раза на **[`ytimg-fix.bat`](ytimg-fix.bat)** и подтвердите запрос прав администратора (UAC).
-3. Откройте YouTube в браузере и обновите страницу через **`Ctrl+F5`**.
+3. Обновите YouTube через **`Ctrl+F5`**, а Discord перезагрузите через **`Ctrl+R`** (или перезапустите клиент из трея).
 
 Готово!
 
 ---
 
-## Что именно делает скрипт
+## Что делает скрипт (v2.0)
 
-1. **Находит папку `zapret`** — проверяет текущую папку, установленную службу `zapret` и запущенные процессы `winws2.exe` / `winws.exe`.
-2. **Ищет рабочий IPv4** — перебирает адреса из DNS (`i.ytimg.com`, `www.youtube.com`, `img.youtube.com`, `yt3.ggpht.com`) и резервные Google IP, проверяя каждый **реальным HTTPS-запросом** (`curl.exe` → `HTTP 200 OK` на картинку `i.ytimg.com`), а не только открытостью порта 443.
-3. **Обновляет системный `hosts`** — делает резервную копию `hosts.bak-YYYYMMDD-HHMMSS` и добавляет блок `# >>> ytimg-fix begin ... # <<< ytimg-fix end` сразу для всех 4 проблемных поддоменов:
-   - `i.ytimg.com`
-   - `i1.ytimg.com`
-   - `i4.ytimg.com`
-   - `i9.ytimg.com`
-4. **Обновляет `lists\ipset-all.txt` и сбрасывает DNS** — сохраняет бэкап `ipset-all.txt.bak-*`, аккуратно дописывает выбранный IP с новой строки (если его ещё нет), выполняет `ipconfig /flushdns` и перезапускает службу `zapret` (если она запущена).
-5. **Проверяет результат** — тестирует все 5 URL превью (`jpg` и `webp` на `i`, `i1`, `i4`, `i9`) без подсказки адреса и выводит `[OK]` / `[FAIL]`.
+1. **Автоматически находит папку `zapret`** — проверяет текущую папку, службу Windows `zapret` и запущенные процессы `winws2.exe` / `winws.exe`.
+2. **Параллельно ищет самый быстрый рабочий IP для YouTube** — одновременно проверяет адреса из DNS (`www.youtube.com`, `i.ytimg.com`, `img.youtube.com`, `yt3.ggpht.com`) и резервные Google IP, выбирая самый быстрый адрес с реальным `HTTP 200` на картинку `i.ytimg.com`. Дополнительно проверяет `yt3/yt4.ggpht.com`, `yt3.googleusercontent.com`, `s.ytimg.com`, `i2/i3.ytimg.com` и добавляет только те, что реально не открываются.
+3. **Параллельно ищет самый быстрый рабочий IP для Discord** — проверяет пул адресов Cloudflare полной загрузкой тестового изображения **> 100 КБ** с `media.discordapp.net` (чтобы отсеять «обрывы» и пропуск только мелких заглушек), а затем прописывает рабочий IP для `media.discordapp.net`, `cdn.discordapp.com`, `images-ext-1/2.discordapp.net`, `discord.com`, `canary/ptb.discord.com` и `updates.discord.com`.
+4. **Аккуратно обновляет `hosts` и `lists\ipset-all.txt`** — перед изменением создаёт бэкапы (`hosts.bak-*` и `ipset-all.txt.bak-*`), пишет блок с маркерами `# >>> ytimg-fix begin ... # <<< ytimg-fix end`, сбрасывает DNS-кэш (`ipconfig /flushdns`) и перезапускает службу `zapret`.
+5. **Проверяет загрузку и проводит диагностику** — тестирует все домены YouTube и Discord без подсказок (`[OK]` / `[FAIL]`), а также проверяет настройки **Безопасного DNS (DoH)** в Chrome / Edge / Brave / Yandex / Opera / Firefox, состояние **IPv6** и наличие доменов в списках `zapret`.
 
 ---
 
-## Если в консоли все `[OK]`, а в браузере превью всё равно не грузятся
+## Если в консоли все `[OK]`, а в браузере/Discord всё равно пусто
 
-1. **Отключите сторонний Безопасный DNS (DNS-over-HTTPS / DoH) в браузере.**
-   Если в Chrome, Edge, Яндекс.Браузере или Firefox включён DoH (Cloudflare, Google, AdGuard и т.п.), браузер **игнорирует системный файл `hosts`**. Переключите настройку DNS на «Использовать текущего поставщика услуг» (системный DNS) или выключите DoH.
-2. **Сбросьте внутренний DNS-кэш браузера:**
-   - В Chrome / Edge: откройте `chrome://net-internals/#dns` → нажмите **Clear host cache**, затем `Ctrl+F5` на YouTube.
+1. **Отключите сторонний Безопасный DNS (DoH) в браузере** (скрипт предупредит, если обнаружит его автоматически):
+   Если в Chrome, Edge, Яндекс.Браузере или Firefox включён сторонний DoH (Cloudflare, Google, AdGuard), браузер **игнорирует системный файл `hosts`**. Переключите на системный DNS или отключите DoH.
+2. **Сбросьте DNS-кэш браузера и обновите клиент:**
+   - В Chrome / Edge: `chrome://net-internals/#dns` → **Clear host cache**, затем `Ctrl+F5` на YouTube.
+   - В Discord: нажмите **`Ctrl+R`** внутри окна Discord или полностью закройте его через иконку в трее и откройте снова.
 3. **Если у провайдера сломан IPv6:**
-   - Откройте `Win+R` → `ncpa.cpl` → свойства активного сетевого адаптера → снимите галочку с **IP версии 6 (TCP/IPv6)**.
+   - `Win+R` → `ncpa.cpl` → свойства активного адаптера → снимите галочку с **IP версии 6 (TCP/IPv6)**.
 
 ---
 
 ## Откат изменений (в 1 клик)
 
 Дважды кликните по **[`ytimg-fix-remove.bat`](ytimg-fix-remove.bat)** (или запустите `ytimg-fix.bat remove`).
-Скрипт удалит из `hosts` только свой блок `# >>> ytimg-fix begin ... # <<< ytimg-fix end`, сделает резервную копию и сбросит DNS-кэш.
+Скрипт удалит из `hosts` только свой блок `# >>> ytimg-fix begin ... # <<< ytimg-fix end`, удалит задачу автолечения (если ставилась), сделает резервную копию и сбросит DNS-кэш.
 
-Исходные бэкапы также сохраняются рядом с изменяемыми файлами:
+Резервные копии сохраняются рядом с файлами:
 - `C:\Windows\System32\drivers\etc\hosts.bak-*`
 - `<папка zapret>\lists\ipset-all.txt.bak-*`
 
@@ -62,27 +62,28 @@
 
 ## Дополнительные режимы запуска
 
-Из командной строки или PowerShell доступны дополнительные режимы:
+Из командной строки в папке со скриптом:
 
 ```bat
-ytimg-fix.bat           :: Подобрать рабочий IP и применить фикс
-ytimg-fix.bat check     :: Проверить статус службы, hosts и загрузку превью без изменений
-ytimg-fix.bat dryrun    :: Показать, какой IP найден и что будет записано, ничего не меняя
-ytimg-fix.bat remove    :: Удалить блок ytimg-fix из hosts
+ytimg-fix.bat                   :: Подобрать быстрейшие IP и починить YouTube + Discord
+ytimg-fix.bat youtube           :: Починить только YouTube
+ytimg-fix.bat discord           :: Починить только Discord
+ytimg-fix.bat check             :: Проверить загрузку медиа и диагностику без изменений
+ytimg-fix.bat dryrun            :: Показать выбранные IP и план правок, ничего не меняя
+ytimg-fix.bat autostart         :: Добавить автопроверку при входе в Windows (самолечение, если IP протухнет)
+ytimg-fix.bat autostart-remove  :: Удалить задачу автопроверки из Планировщика
+ytimg-fix.bat remove            :: Полностью удалить блок ytimg-fix из hosts
 ```
 
 Флаги PowerShell при прямом запуске [`ytimg-fix.ps1`](ytimg-fix.ps1):
-- `-ZapretDir "C:\path\to\zapret"` — указать папку zapret вручную
-- `-NoRestart` — не перезапускать службу `zapret` автоматически
-- `-Check` / `-DryRun` / `-Remove`
+`-YouTubeOnly`, `-DiscordOnly`, `-Check`, `-DryRun`, `-Remove`, `-AutoHeal`, `-InstallTask`, `-RemoveTask`, `-ZapretDir "C:\path\to\zapret"`, `-NoRestart`.
 
 ---
 
 ## Ограничения
 
-- Пункты `Update Hosts File` и `Update IPSet List` в `service.bat` самого zapret перезаписывают эти файлы. После их запуска просто кликните `ytimg-fix.bat` ещё раз.
-- Выбранный IP со временем может перестать отвечать — в этом случае также достаточно заново запустить `ytimg-fix.bat`.
-- Если вы используете zapret через `.bat`-файл (например `general.bat`), а не как службу Windows, после применения фикса перезапустите окно zapret вручную.
+- Пункты `Update Hosts File` и `Update IPSet List` в `service.bat` самого zapret перезаписывают эти файлы — после их запуска просто кликните `ytimg-fix.bat` ещё раз (либо включите `ytimg-fix.bat autostart`).
+- Если вы запускаете zapret через `.bat`-файл (например `general.bat`), а не как службу Windows, после применения фикса перезапустите окно zapret вручную.
 
 ---
 

@@ -11,6 +11,14 @@ if /i "%~1"=="remove" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ytimg-fix.ps1" -Check
 ) else if /i "%~1"=="dryrun" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ytimg-fix.ps1" -DryRun
+) else if /i "%~1"=="youtube" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ytimg-fix.ps1" -YouTubeOnly
+) else if /i "%~1"=="discord" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ytimg-fix.ps1" -DiscordOnly
+) else if /i "%~1"=="autostart" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ytimg-fix.ps1" -InstallTask
+) else if /i "%~1"=="autostart-remove" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ytimg-fix.ps1" -RemoveTask
 ) else (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ytimg-fix.ps1"
 )
