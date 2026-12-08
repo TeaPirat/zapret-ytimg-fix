@@ -1,8 +1,9 @@
 # zapret-ytimg-fix
 
-Фикс в **один клик** для проблем с загрузкой медиа при использовании [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube):
+Фикс в **один клик** для проблем с загрузкой медиа и Cloudflare WARP при использовании [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube):
 - **YouTube**: не грузятся превью роликов (а у части провайдеров — и аватарки каналов);
-- **Discord**: картинки/вложения не грузятся или отображаются сильно размытыми (вечные заглушки).
+- **Discord**: картинки/вложения не грузятся или отображаются сильно размытыми (вечные заглушки);
+- **Cloudflare WARP**: ошибка `CF_HAPPY_EYEBALLS_MITM_FAILURE` («подключение заблокировано») после обновления клиента до веток `2026.x`.
 
 > Windows 10/11, PowerShell 5.1+, без сторонних утилит. Основан на идее [grusss111-ux/zapret-ytimg-fix](https://github.com/grusss111-ux/zapret-ytimg-fix), переработан для параллельного поиска быстрейших рабочих IPv4, поддержки Discord-медиа и полной автодиагностики.
 
@@ -13,27 +14,34 @@
 - **YouTube (`i.ytimg.com`, `i1/i4/i9.ytimg.com`)**: DNS часто отдаёт IP-адреса, заблокированные на уровне TCP/IP ещё до TLS-рукопожатия — обход DPI на них не срабатывает.
 - **Discord (`media.discordapp.net`, `cdn.discordapp.com`, `images-ext-1/2.discordapp.net`)**: часть адресов Cloudflare (особенно пул `.232`) и QUIC (`HTTP/3`) сильно троттлятся или не отдают файлы целиком — в клиенте видны только размытые превью-заглушки. А встроенный пункт `Update Hosts File` в `service.bat` только открывает Блокнот и требует ручного копирования.
 
-При этом другие рабочие фронтенд-IP Google и Cloudflare стабильно отдают полные файлы без ошибок.
+- **Cloudflare WARP (`CF_HAPPY_EYEBALLS_MITM_FAILURE`)**: новые версии WARP (`2026.x`) переключили туннель по умолчанию на протокол **MASQUE** (`162.159.198.2:443`) и убрали переключатель протокола из графического интерфейса. Провайдеры часто блокируют эндпоинт MASQUE на уровне IP/TCP, а при отключённом `GameFilter` и отсутствии подсетей `162.159.192.0/20` в `ipset-all.txt` `zapret` не применяет обход к портам WireGuard (`500, 1701, 2408, 4500`) и DoT (`853`).
 
 ---
 
 ## Быстрый запуск (в 1 клик)
 
 1. Перейдите в раздел **Releases** (справа на странице репозитория), откройте последний релиз и скачайте ZIP-архив из блока **Assets** (или нажмите **Code → Download ZIP**). Распакуйте в любую папку (можно прямо в папку `zapret`, но не обязательно — скрипт найдёт её сам).
-2. Нажмите два раза на **[`ytimg-fix.bat`](ytimg-fix.bat)** и подтвердите запрос прав администратора (UAC).
+2. Нажмите два раза на **[`ytimg-fix.bat`](ytimg-fix.bat)** (или **[`ytimg-fix-menu.bat`](ytimg-fix-menu.bat)**) и подтвердите автоматический запрос прав администратора (UAC). Если окно UAC отклонили, кликните правой кнопкой → **«Запуск от имени администратора»**.
 3. Обновите YouTube через **`Ctrl+F5`**, а Discord перезагрузите через **`Ctrl+R`** (или перезапустите клиент из трея).
 
 Готово!
 
 ---
 
-## Что делает скрипт (v2.0)
+При этом другие рабочие фронтенд-IP Google и Cloudflare стабильно отдают полные файлы без ошибок (а для WARP — переключение на WireGuard + настройка портов в `zapret`).
+
+---
+
+## Что делает скрипт (v2.3)
 
 1. **Автоматически находит папку `zapret`** — проверяет текущую папку, службу Windows `zapret` и запущенные процессы `winws2.exe` / `winws.exe`.
 2. **Параллельно ищет самый быстрый рабочий IP для YouTube** — одновременно проверяет адреса из DNS (`www.youtube.com`, `i.ytimg.com`, `img.youtube.com`, `yt3.ggpht.com`) и резервные Google IP, выбирая самый быстрый адрес с реальным `HTTP 200` на картинку `i.ytimg.com`. Дополнительно проверяет `yt3/yt4.ggpht.com`, `yt3.googleusercontent.com`, `s.ytimg.com`, `i2/i3.ytimg.com` и добавляет только те, что реально не открываются.
 3. **Параллельно ищет самый быстрый рабочий IP для Discord** — проверяет пул адресов Cloudflare полной загрузкой тестового изображения **> 100 КБ** с `media.discordapp.net` (чтобы отсеять «обрывы» и пропуск только мелких заглушек), а затем прописывает рабочий IP для `media.discordapp.net`, `cdn.discordapp.com`, `images-ext-1/2.discordapp.net`, `discord.com`, `canary/ptb.discord.com` и `updates.discord.com`.
 4. **Аккуратно обновляет `hosts` и `lists\ipset-all.txt`** — перед изменением создаёт бэкапы (`hosts.bak-*` и `ipset-all.txt.bak-*`), пишет блок с маркерами `# >>> ytimg-fix begin ... # <<< ytimg-fix end`, сбрасывает DNS-кэш (`ipconfig /flushdns`) и перезапускает службу `zapret`.
-5. **Проверяет загрузку и проводит диагностику** — тестирует все домены YouTube и Discord без подсказок (`[OK]` / `[FAIL]`), а также проверяет настройки **Безопасного DNS (DoH)** в Chrome / Edge / Brave / Yandex / Opera / Firefox, состояние **IPv6** и наличие доменов в списках `zapret`.
+5. **Проверяет загрузку и проводит диагностику** — тестирует все домены YouTube и Discord без подсказок (`[OK]` / `[FAIL]`), проверяет настройки **Безопасного DNS (DoH)** в Chrome / Edge / Brave / Yandex / Opera / Firefox, состояние **IPv6**, наличие доменов в списках `zapret` и текущий протокол **Cloudflare WARP**.
+6. **Опционально чинит Cloudflare WARP (`ytimg-fix.bat warp` или пункт `4` в меню)** — переводит WARP через `warp-cli` на `WireGuard` + `warp+doh` («Трафик и DNS (HTTPS)»), добавляет подсети WARP/DNS (`162.159.192.0/20`, `188.114.96.0/22`, `162.159.36.1`, `162.159.46.1`, `1.1.1.1`, `1.0.0.1`) в `lists\ipset-all.txt`, включает точечный `GameFilter` на порты `TCP 853` и `UDP 500, 1701, 2408, 4500` (не затирая уже настроенные игровые диапазоны) и перезапускает службу `zapret` с автооткатом при ошибке.
+
+> **Важно при использовании WARP:** перед подключением WARP отключайте другие VPN. Если у вас работает автопереключатель VPN/`zapret`, после отключения другого VPN подождите 15–20 секунд, чтобы `zapret` успел запуститься, и только потом включайте WARP. Откатить правки WARP можно командой `ytimg-fix.bat warp-undo` (пункт `5` в меню).
 
 ---
 
@@ -70,15 +78,17 @@
 ytimg-fix.bat                   :: Подобрать быстрейшие IP и починить YouTube + Discord
 ytimg-fix.bat youtube           :: Починить только YouTube
 ytimg-fix.bat discord           :: Починить только Discord
+ytimg-fix.bat warp              :: Починить Cloudflare WARP (WireGuard + порты в zapret)
+ytimg-fix.bat warp-undo         :: Откатить настройки Cloudflare WARP и zapret
 ytimg-fix.bat check             :: Проверить загрузку медиа и диагностику без изменений
 ytimg-fix.bat dryrun            :: Показать выбранные IP и план правок, ничего не меняя
-ytimg-fix.bat autostart         :: Добавить автопроверку при входе в Windows (самолечение, если IP протухнет)
+ytimg-fix.bat autostart         :: Добавить автопроверку при входе в Windows (самолечение, работает и с кириллицей в пути)
 ytimg-fix.bat autostart-remove  :: Удалить задачу автопроверки из Планировщика
 ytimg-fix.bat remove            :: Полностью удалить блок ytimg-fix из hosts
 ```
 
 Флаги PowerShell при прямом запуске [`ytimg-fix.ps1`](ytimg-fix.ps1):
-`-YouTubeOnly`, `-DiscordOnly`, `-Check`, `-DryRun`, `-Remove`, `-AutoHeal`, `-InstallTask`, `-RemoveTask`, `-ZapretDir "C:\path\to\zapret"`, `-NoRestart`.
+`-YouTubeOnly`, `-DiscordOnly`, `-FixWarp`, `-UndoWarp`, `-Check`, `-DryRun`, `-Remove`, `-AutoHeal`, `-InstallTask`, `-RemoveTask`, `-ZapretDir "C:\path\to\zapret"`, `-NoRestart`.
 
 ---
 

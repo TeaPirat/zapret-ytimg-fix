@@ -8,6 +8,8 @@ param(
     [switch]$AutoHeal,
     [switch]$InstallTask,
     [switch]$RemoveTask,
+    [switch]$FixWarp,
+    [switch]$UndoWarp,
     [string]$ZapretDir
 )
 
@@ -15,6 +17,9 @@ $ErrorActionPreference = 'Stop'
 
 if ($YouTubeOnly -and $DiscordOnly) {
     throw 'Cannot use -YouTubeOnly and -DiscordOnly together.'
+}
+if ($FixWarp -and $UndoWarp) {
+    throw 'Cannot use -FixWarp and -UndoWarp together.'
 }
 
 $scriptPath = $MyInvocation.MyCommand.Path
@@ -271,17 +276,393 @@ function Find-FastestIp {
 
 function Write-AsciiLines {
     param([string]$Path, [string[]]$Lines)
-    $item = Get-Item -Path $Path -Force
-    $wasReadOnly = $item.IsReadOnly
-    if ($wasReadOnly) {
-        $item.IsReadOnly = $false
+    $wasReadOnly = $false
+    if (Test-Path -LiteralPath $Path) {
+        $item = Get-Item -LiteralPath $Path -Force
+        $wasReadOnly = $item.IsReadOnly
+        if ($wasReadOnly) {
+            $item.IsReadOnly = $false
+        }
+    } else {
+        $parent = Split-Path -Parent $Path
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            [void](New-Item -ItemType Directory -Path $parent -Force)
+        }
     }
     try {
         [System.IO.File]::WriteAllLines($Path, [string[]]$Lines, [System.Text.Encoding]::ASCII)
     } finally {
         if ($wasReadOnly) {
-            try { (Get-Item -Path $Path -Force).IsReadOnly = $true } catch {}
+            try { (Get-Item -LiteralPath $Path -Force).IsReadOnly = $true } catch {}
         }
+    }
+}
+
+function Find-WarpCli {
+    $candidates = @()
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles 'Cloudflare\Cloudflare WARP\warp-cli.exe')
+    }
+    $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+    if ($pf86) {
+        $candidates += (Join-Path $pf86 'Cloudflare\Cloudflare WARP\warp-cli.exe')
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) {
+            return $c
+        }
+    }
+    $cmd = Get-Command 'warp-cli.exe' -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Invoke-WarpCli {
+    param([string]$WarpCli, [string[]]$Arguments)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $WarpCli @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $lines = @($out | ForEach-Object { "$_".TrimEnd() } | Where-Object { $_ -ne '' })
+    return [PSCustomObject]@{
+        ExitCode = $code
+        Output   = $lines
+    }
+}
+
+function Get-WarpSettingsInfo {
+    param([string]$WarpCli)
+    $st = Invoke-WarpCli -WarpCli $WarpCli -Arguments @('status')
+    $cf = Invoke-WarpCli -WarpCli $WarpCli -Arguments @('settings')
+
+    $statusText = 'Unknown'
+    foreach ($line in $st.Output) {
+        if ($line -match '^Status update:\s*(.+)$') {
+            $statusText = $Matches[1].Trim()
+            break
+        }
+    }
+
+    $protocol = 'Unknown'
+    $mode = 'Unknown'
+    foreach ($line in $cf.Output) {
+        if ($line -match 'WARP tunnel protocol:\s*(.+)$') {
+            $protocol = $Matches[1].Trim()
+        } elseif ($line -match '(?:^|\t|\))\s*Mode:\s*(.+)$') {
+            $mode = $Matches[1].Trim()
+        }
+    }
+
+    return [PSCustomObject]@{
+        Status   = $statusText
+        Protocol = $protocol
+        Mode     = $mode
+    }
+}
+
+function Test-PortInRangeSpec {
+    param([string]$RangeSpec, [int]$Port)
+    if ([string]::IsNullOrWhiteSpace($RangeSpec)) { return $false }
+    foreach ($tok in ($RangeSpec -split ',')) {
+        $t = $tok.Trim()
+        if ($t -match '^(\d+)$') {
+            if ([int]$Matches[1] -eq $Port) { return $true }
+        } elseif ($t -match '^(\d+)-(\d+)$') {
+            $lo = [int]$Matches[1]; $hi = [int]$Matches[2]
+            if ($Port -ge $lo -and $Port -le $hi) { return $true }
+        }
+    }
+    return $false
+}
+
+function Merge-PortRangeSpec {
+    param([string]$Existing, [int[]]$RequiredPorts)
+    if ([string]::IsNullOrWhiteSpace($Existing) -or $Existing.Trim() -eq '12') {
+        return ($RequiredPorts -join ',')
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($tok in ($Existing -split ',')) {
+        $t = $tok.Trim()
+        if ($t -and $t -ne '12') {
+            $parts.Add($t)
+        }
+    }
+    $cleanExisting = $parts -join ','
+    foreach ($p in $RequiredPorts) {
+        if (-not (Test-PortInRangeSpec -RangeSpec $cleanExisting -Port $p)) {
+            $parts.Add("$p")
+        }
+    }
+    return ($parts -join ',')
+}
+
+function Update-ZapretServiceImagePathForWarp {
+    param([string]$ImagePath)
+    $updated = $ImagePath
+
+    $updated = [regex]::Replace($updated, '(--wf-tcp(?:-out)?=)([^\s]+)', {
+        param($m)
+        $merged = Merge-PortRangeSpec -Existing $m.Groups[2].Value -RequiredPorts @(853)
+        return $m.Groups[1].Value + $merged
+    })
+
+    $updated = [regex]::Replace($updated, '(--wf-udp(?:-out)?=)([^\s]+)', {
+        param($m)
+        $merged = Merge-PortRangeSpec -Existing $m.Groups[2].Value -RequiredPorts @(500, 1701, 2408, 4500)
+        return $m.Groups[1].Value + $merged
+    })
+
+    if ($updated -match '--name="GameFilter TCP"\s+--filter-tcp=') {
+        $updated = [regex]::Replace($updated, '(--name="GameFilter TCP"\s+--filter-tcp=)([^\s]+)', {
+            param($m)
+            $merged = Merge-PortRangeSpec -Existing $m.Groups[2].Value -RequiredPorts @(853)
+            return $m.Groups[1].Value + $merged
+        })
+    } else {
+        $updated = [regex]::Replace($updated, '(--filter-tcp=)(12)(?=\s|$)', {
+            param($m)
+            return $m.Groups[1].Value + '853'
+        })
+    }
+
+    if ($updated -match '--name="GameFilter UDP"\s+--filter-udp=') {
+        $updated = [regex]::Replace($updated, '(--name="GameFilter UDP"\s+--filter-udp=)([^\s]+)', {
+            param($m)
+            $merged = Merge-PortRangeSpec -Existing $m.Groups[2].Value -RequiredPorts @(500, 1701, 2408, 4500)
+            return $m.Groups[1].Value + $merged
+        })
+    } else {
+        $updated = [regex]::Replace($updated, '(--filter-udp=)(12)(?=\s|$)', {
+            param($m)
+            return $m.Groups[1].Value + '500,1701,2408,4500'
+        })
+    }
+
+    return [PSCustomObject]@{
+        Updated = $updated
+        Changed = ($updated -ne $ImagePath)
+    }
+}
+
+function Invoke-FixWarp {
+    param([switch]$IsDryRun)
+
+    $warpCli = Find-WarpCli
+    $zapretRoot = Find-ZapretRoot
+    if (-not $warpCli -and -not $zapretRoot) {
+        throw 'Neither Cloudflare WARP (warp-cli.exe) nor zapret was detected.'
+    }
+
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    Write-Host '[1/3] Checking Cloudflare WARP & zapret...'
+    Write-Host "  WARP CLI : $(if ($warpCli) { $warpCli } else { 'not installed' })"
+    Write-Host "  zapret   : $(if ($zapretRoot) { $zapretRoot } else { 'not detected' })"
+
+    if ($warpCli) {
+        $info = Get-WarpSettingsInfo -WarpCli $warpCli
+        Write-Host '[2/3] Configuring Cloudflare WARP (WireGuard + warp+doh, keeping disconnected)...'
+        Write-Host "  Current  : status=$($info.Status), protocol=$($info.Protocol), mode=$($info.Mode)"
+        if ($IsDryRun) {
+            Write-Host '  [DryRun] Would run: warp-cli tunnel protocol set WireGuard'
+            Write-Host '  [DryRun] Would run: warp-cli mode warp+doh'
+            Write-Host '  [DryRun] Would run: warp-cli tunnel endpoint reset'
+            Write-Host '  [DryRun] Would run: warp-cli tunnel masque-options reset'
+        } else {
+            $cmds = @(
+                @('tunnel', 'protocol', 'set', 'WireGuard'),
+                @('mode', 'warp+doh'),
+                @('tunnel', 'endpoint', 'reset'),
+                @('tunnel', 'masque-options', 'reset')
+            )
+            foreach ($c in $cmds) {
+                $r = Invoke-WarpCli -WarpCli $warpCli -Arguments $c
+                if ($r.ExitCode -ne 0) {
+                    Write-Warning "  warp-cli $($c -join ' ') returned exit code $($r.ExitCode): $($r.Output -join ' ')"
+                }
+            }
+            $after = Get-WarpSettingsInfo -WarpCli $warpCli
+            Write-Host "  Applied  : protocol=$($after.Protocol), mode=$($after.Mode)" -ForegroundColor Green
+        }
+    } else {
+        Write-Host '[2/3] Skipping warp-cli configuration (warp-cli.exe not found).'
+    }
+
+    Write-Host '[3/3] Updating zapret rules for Cloudflare WARP (WireGuard UDP + DoT 853)...'
+    if ($zapretRoot) {
+        $ipsetPath = Join-Path $zapretRoot 'lists\ipset-all.txt'
+        $warpIps = @('162.159.192.0/20', '188.114.96.0/22', '162.159.36.1', '162.159.46.1', '1.1.1.1', '1.0.0.1')
+        $curIpset = @(Get-Content -LiteralPath $ipsetPath -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        $missingIps = @($warpIps | Where-Object { $curIpset -notcontains $_ })
+        if ($missingIps.Count -gt 0) {
+            if ($IsDryRun) {
+                Write-Host "  [DryRun] Would append to ipset-all.txt: $($missingIps -join ', ')"
+            } else {
+                Copy-Item -LiteralPath $ipsetPath -Destination "$ipsetPath.bak-$stamp"
+                Write-AsciiLines -Path $ipsetPath -Lines ($curIpset + $missingIps)
+                Write-Host "  Added to ipset-all.txt: $($missingIps -join ', ') (backup: $ipsetPath.bak-$stamp)"
+            }
+        } else {
+            Write-Host '  WARP & Cloudflare DNS IPs already present in ipset-all.txt.'
+        }
+
+        $utilsDir = Join-Path $zapretRoot 'utils'
+        $gfPath = Join-Path $utilsDir 'game_filter.enabled'
+        $gfBak = Join-Path $utilsDir 'game_filter.enabled.warp-bak'
+        $gfAbsent = Join-Path $utilsDir 'game_filter.enabled.warp-absent'
+
+        $curTcp = ''; $curUdp = ''
+        if (Test-Path -LiteralPath $gfPath) {
+            foreach ($line in (Get-Content -LiteralPath $gfPath -ErrorAction SilentlyContinue)) {
+                if ($line -match '^\s*tcp\s*=\s*(.+)$') { $curTcp = $Matches[1].Trim() }
+                elseif ($line -match '^\s*udp\s*=\s*(.+)$') { $curUdp = $Matches[1].Trim() }
+            }
+        }
+        $newTcp = Merge-PortRangeSpec -Existing $curTcp -RequiredPorts @(853)
+        $newUdp = Merge-PortRangeSpec -Existing $curUdp -RequiredPorts @(500, 1701, 2408, 4500)
+        $gfLines = @('mode=all', "tcp=$newTcp", "udp=$newUdp")
+
+        if ($IsDryRun) {
+            Write-Host "  [DryRun] Would set $gfPath -> $($gfLines -join '; ')"
+        } else {
+            if (-not (Test-Path -LiteralPath $utilsDir)) {
+                [void](New-Item -ItemType Directory -Path $utilsDir -Force)
+            }
+            if ((Test-Path -LiteralPath $gfPath) -and -not (Test-Path -LiteralPath $gfBak) -and -not (Test-Path -LiteralPath $gfAbsent)) {
+                Copy-Item -LiteralPath $gfPath -Destination $gfBak
+            } elseif (-not (Test-Path -LiteralPath $gfPath) -and -not (Test-Path -LiteralPath $gfBak) -and -not (Test-Path -LiteralPath $gfAbsent)) {
+                Write-AsciiLines -Path $gfAbsent -Lines @('absent')
+            }
+            Write-AsciiLines -Path $gfPath -Lines $gfLines
+            Write-Host "  Updated game_filter.enabled (tcp=$newTcp; udp=$newUdp)."
+        }
+
+        $regPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret'
+        $svc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+        if ($svc -and (Test-Path -LiteralPath $regPath)) {
+            $curImg = (Get-ItemProperty -LiteralPath $regPath -Name 'ImagePath' -ErrorAction SilentlyContinue).ImagePath
+            if ($curImg) {
+                $imgRes = Update-ZapretServiceImagePathForWarp -ImagePath $curImg
+                if ($imgRes.Changed) {
+                    $imgBak = Join-Path $utilsDir 'zapret-warp-imagepath.bak.txt'
+                    if ($IsDryRun) {
+                        Write-Host "  [DryRun] Would update zapret service ImagePath (save backup to $imgBak) and restart zapret."
+                    } else {
+                        if (-not (Test-Path -LiteralPath $imgBak)) {
+                            [System.IO.File]::WriteAllText($imgBak, $curImg, [System.Text.Encoding]::UTF8)
+                        }
+                        Set-ItemProperty -LiteralPath $regPath -Name 'ImagePath' -Value $imgRes.Updated
+                        Write-Host "  Updated zapret service ImagePath (backup: $imgBak)."
+
+                        if (-not $NoRestart -and $svc.Status -eq 'Running') {
+                            try {
+                                Restart-Service -Name 'zapret' -Force -ErrorAction Stop
+                                Start-Sleep -Seconds 2
+                                $afterSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+                                if (-not $afterSvc -or $afterSvc.Status -ne 'Running') {
+                                    throw 'zapret service did not stay Running after restart.'
+                                }
+                                Write-Host '  Restarted zapret service cleanly.' -ForegroundColor Green
+                            } catch {
+                                Write-Warning "zapret restart check failed ($($_.Exception.Message)). Rolling back ImagePath..."
+                                $origImg = [System.IO.File]::ReadAllText($imgBak, [System.Text.Encoding]::UTF8)
+                                Set-ItemProperty -LiteralPath $regPath -Name 'ImagePath' -Value $origImg
+                                Restart-Service -Name 'zapret' -Force -ErrorAction SilentlyContinue
+                                throw 'Rolled back zapret service ImagePath after restart failure.'
+                            }
+                        }
+                    }
+                } else {
+                    Write-Host '  zapret service ImagePath already covers WARP ports.'
+                }
+            }
+        } else {
+            Write-Host '  Note: zapret is not installed as a Windows service. If you launch zapret via .bat, enable GameFilter (TCP 853, UDP 500,1701,2408,4500) and restart its window.' -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host '  Skipped zapret rules (zapret folder not detected).'
+    }
+
+    Write-Host ''
+    if (-not $IsDryRun) {
+        Write-Host 'Done! To test Cloudflare WARP:' -ForegroundColor Green
+        Write-Host '  1. Disconnect any other VPN first.'
+        Write-Host '  2. Wait ~15-20s if you use an auto VPN/zapret switcher so zapret is Running.'
+        Write-Host '  3. Connect in Cloudflare WARP (mode is set to 1.1.1.1 with WARP / HTTPS).'
+    }
+}
+
+function Invoke-UndoWarp {
+    param([switch]$IsDryRun)
+
+    $warpCli = Find-WarpCli
+    $zapretRoot = Find-ZapretRoot
+
+    if ($warpCli) {
+        Write-Host '[1/2] Resetting Cloudflare WARP protocol/mode overrides...'
+        if ($IsDryRun) {
+            Write-Host '  [DryRun] Would run: warp-cli tunnel protocol reset, mode warp, tunnel endpoint reset, tunnel masque-options reset'
+        } else {
+            foreach ($c in @(
+                @('tunnel', 'protocol', 'reset'),
+                @('mode', 'warp'),
+                @('tunnel', 'endpoint', 'reset'),
+                @('tunnel', 'masque-options', 'reset')
+            )) {
+                [void](Invoke-WarpCli -WarpCli $warpCli -Arguments $c)
+            }
+            Write-Host '  Cloudflare WARP settings reset to defaults.'
+        }
+    } else {
+        Write-Host '[1/2] warp-cli.exe not found; skipping WARP reset.'
+    }
+
+    Write-Host '[2/2] Restoring zapret service & GameFilter backups (if any)...'
+    if ($zapretRoot) {
+        $utilsDir = Join-Path $zapretRoot 'utils'
+        $gfPath = Join-Path $utilsDir 'game_filter.enabled'
+        $gfBak = Join-Path $utilsDir 'game_filter.enabled.warp-bak'
+        $gfAbsent = Join-Path $utilsDir 'game_filter.enabled.warp-absent'
+        $imgBak = Join-Path $utilsDir 'zapret-warp-imagepath.bak.txt'
+        if (-not (Test-Path -LiteralPath $imgBak)) {
+            $altImgBak = Join-Path $utilsDir 'zapret-imagepath.bak.txt'
+            if (Test-Path -LiteralPath $altImgBak) { $imgBak = $altImgBak }
+        }
+
+        if ($IsDryRun) {
+            if (Test-Path -LiteralPath $imgBak) { Write-Host "  [DryRun] Would restore ImagePath from $imgBak" }
+            if (Test-Path -LiteralPath $gfBak)  { Write-Host "  [DryRun] Would restore $gfPath from $gfBak" }
+            if (Test-Path -LiteralPath $gfAbsent) { Write-Host "  [DryRun] Would remove $gfPath" }
+            return
+        }
+
+        if (Test-Path -LiteralPath $gfBak) {
+            Copy-Item -LiteralPath $gfBak -Destination $gfPath -Force
+            Remove-Item -LiteralPath $gfBak -Force
+            Write-Host '  Restored utils\game_filter.enabled from backup.'
+        } elseif (Test-Path -LiteralPath $gfAbsent) {
+            if (Test-Path -LiteralPath $gfPath) { Remove-Item -LiteralPath $gfPath -Force }
+            Remove-Item -LiteralPath $gfAbsent -Force
+            Write-Host '  Removed utils\game_filter.enabled.'
+        }
+
+        $regPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret'
+        $svc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+        if ($svc -and (Test-Path -LiteralPath $imgBak) -and (Test-Path -LiteralPath $regPath)) {
+            $origImg = [System.IO.File]::ReadAllText($imgBak, [System.Text.Encoding]::UTF8)
+            Set-ItemProperty -LiteralPath $regPath -Name 'ImagePath' -Value $origImg
+            Remove-Item -LiteralPath $imgBak -Force
+            Write-Host '  Restored zapret service ImagePath from backup.'
+            if (-not $NoRestart -and $svc.Status -eq 'Running') {
+                Restart-Service -Name 'zapret' -Force
+                Write-Host '  Restarted zapret service.'
+            }
+        }
+    } else {
+        Write-Host '  zapret folder not detected; nothing to restore.'
     }
 }
 
@@ -365,6 +746,17 @@ function Invoke-Diagnostics {
         Write-Host '  [INFO] zapret is running via .bat process (not Windows service). Restart its window manually after changes.' -ForegroundColor Yellow
     } else {
         Write-Host '  [WARN] zapret does not appear to be running right now.' -ForegroundColor Yellow
+    }
+
+    $warpCli = Find-WarpCli
+    if ($warpCli) {
+        try {
+            $wInfo = Get-WarpSettingsInfo -WarpCli $warpCli
+            Write-Host "  [INFO] Cloudflare WARP: status=$($wInfo.Status), protocol=$($wInfo.Protocol), mode=$($wInfo.Mode)"
+            if ($wInfo.Protocol -eq 'MASQUE') {
+                Write-Host '  [TIP]  WARP uses MASQUE (often blocked by ISP -> CF_HAPPY_EYEBALLS_MITM_FAILURE). Run "ytimg-fix.bat warp" (menu option 4) to switch to WireGuard + configure zapret.' -ForegroundColor Yellow
+            }
+        } catch {}
     }
 
     if ($DetectedZapretRoot) {
@@ -453,26 +845,58 @@ if (-not (Test-Path $hostsPath)) {
     throw "hosts file not found: $hostsPath"
 }
 
+function Remove-AutoHealTask {
+    if (Get-Command 'Unregister-ScheduledTask' -ErrorAction SilentlyContinue) {
+        try {
+            $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($existing) {
+                Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            }
+            return
+        } catch {}
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 if ($InstallTask) {
     $psExe = (Get-Process -Id $PID).Path
-    $cmd = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptPath`" -AutoHeal"
-    & schtasks.exe /Create /TN $taskName /SC ONLOGON /RL HIGHEST /F /TR $cmd
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to create scheduled task $taskName"
+    $argStr = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptPath`" -AutoHeal"
+    if (Get-Command 'Register-ScheduledTask' -ErrorAction SilentlyContinue) {
+        $action    = New-ScheduledTaskAction -Execute $psExe -Argument $argStr
+        $trigger   = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
+        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+        [void](Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force)
+    } else {
+        $cmd = "`"$psExe`" $argStr"
+        & schtasks.exe /Create /TN $taskName /SC ONLOGON /RL HIGHEST /F /TR $cmd
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create scheduled task $taskName"
+        }
     }
     Write-Host "Scheduled task '$taskName' installed (runs at logon to auto-heal broken media IPs)." -ForegroundColor Green
     exit 0
 }
 
 if ($RemoveTask) {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & schtasks.exe /Delete /TN $taskName /F 2>$null
-    } finally {
-        $ErrorActionPreference = $prevEap
-    }
+    Remove-AutoHealTask
     Write-Host "Scheduled task '$taskName' removed (if it existed)."
+    exit 0
+}
+
+if ($FixWarp) {
+    Invoke-FixWarp -IsDryRun:$DryRun
+    exit 0
+}
+
+if ($UndoWarp) {
+    Invoke-UndoWarp -IsDryRun:$DryRun
     exit 0
 }
 
@@ -511,9 +935,7 @@ if ($Remove) {
     Write-AsciiLines -Path $hostsPath -Lines $cur
     ipconfig /flushdns | Out-Null
 
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try { & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null } finally { $ErrorActionPreference = $prevEap }
+    Remove-AutoHealTask
 
     Write-Host 'ytimg-fix block removed from hosts and DNS cache flushed.'
     Write-Host 'Note: lists\ipset-all.txt was not modified (restore from ipset-all.txt.bak-* if needed).'
