@@ -1,37 +1,72 @@
 @echo off
-net session >nul 2>&1
-if %errorlevel% neq 0 (
-    set "_YTF_SELF=%~f0"
-    set "_YTF_ARGS=%*"
-    powershell -NoProfile -Command "$ErrorActionPreference='Stop'; if ([string]::IsNullOrWhiteSpace($env:_YTF_ARGS)) { Start-Process -FilePath $env:_YTF_SELF -Verb RunAs } else { Start-Process -FilePath $env:_YTF_SELF -ArgumentList $env:_YTF_ARGS -Verb RunAs }"
-    if errorlevel 1 (
-        echo.
-        echo Administrator privileges are required. Right-click this file and select "Run as administrator".
-        pause
-        exit /b 1
-    )
-    exit /b 0
-)
+setlocal EnableExtensions
+powershell -NoProfile -Command "exit ([int](-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)))"
+if not errorlevel 1 goto :elevated
+if "%_YTF_ELEVATED%"=="1" goto :elevate_fail
+set "_YTF_ELEVATED=1"
+set "_YTF_SELF=%~f0"
+set "_YTF_ARGS=%*"
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; if ([string]::IsNullOrWhiteSpace($env:_YTF_ARGS)) { Start-Process -FilePath $env:_YTF_SELF -Verb RunAs } else { Start-Process -FilePath $env:_YTF_SELF -ArgumentList $env:_YTF_ARGS -Verb RunAs }"
+if errorlevel 1 goto :elevate_fail
+exit /b 0
+
+:elevate_fail
+echo.
+echo Administrator privileges are required. Right-click this file and select "Run as administrator".
+pause
+exit /b 1
+
+:elevated
 cd /d "%~dp0"
-if /i "%~1"=="remove" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -Remove
-) else if /i "%~1"=="check" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -Check
-) else if /i "%~1"=="dryrun" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -DryRun
-) else if /i "%~1"=="youtube" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -YouTubeOnly
-) else if /i "%~1"=="discord" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -DiscordOnly
-) else if /i "%~1"=="autostart" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -InstallTask
-) else if /i "%~1"=="autostart-remove" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -RemoveTask
-) else if /i "%~1"=="warp" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -FixWarp
-) else if /i "%~1"=="warp-undo" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -UndoWarp
-) else (
-    powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1"
-)
+set "_YTF_CMD=%~1"
+if defined _YTF_CMD set "_YTF_CMD=%_YTF_CMD:"=%"
+if /i "%_YTF_CMD%"=="remove" goto :run_remove
+if /i "%_YTF_CMD%"=="check" goto :run_check
+if /i "%_YTF_CMD%"=="dryrun" goto :run_dryrun
+if /i "%_YTF_CMD%"=="youtube" goto :run_youtube
+if /i "%_YTF_CMD%"=="discord" goto :run_discord
+if /i "%_YTF_CMD%"=="autostart" goto :run_autostart
+if /i "%_YTF_CMD%"=="autostart-remove" goto :run_autostart_remove
+if /i "%_YTF_CMD%"=="warp" goto :run_warp
+if /i "%_YTF_CMD%"=="warp-undo" goto :run_warp_undo
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1"
+goto :done
+
+:run_remove
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -Remove
+goto :done
+
+:run_check
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -Check
+goto :done
+
+:run_dryrun
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -DryRun
+goto :done
+
+:run_youtube
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -YouTubeOnly
+goto :done
+
+:run_discord
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -DiscordOnly
+goto :done
+
+:run_autostart
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -InstallTask
+goto :done
+
+:run_autostart_remove
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -RemoveTask
+goto :done
+
+:run_warp
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -FixWarp
+goto :done
+
+:run_warp_undo
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -UndoWarp
+goto :done
+
+:done
 pause

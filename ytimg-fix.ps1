@@ -67,6 +67,8 @@ function Resolve-ZapretDirFromCmdLine {
     $exePath = $null
     if ($CmdLine -match '^\s*"([^"]+)"') {
         $exePath = $Matches[1]
+    } elseif ($CmdLine -match '([A-Za-z]:\\[^"]*?\\winws2?\.exe)') {
+        $exePath = $Matches[1]
     } elseif ($CmdLine -match '^\s*(\S+)') {
         $exePath = $Matches[1]
     }
@@ -75,7 +77,7 @@ function Resolve-ZapretDirFromCmdLine {
     if (-not $binDir) { return $null }
     $parentDir = Split-Path -Parent $binDir
     foreach ($candidate in @($parentDir, $binDir)) {
-        if ($candidate -and (Test-Path (Join-Path $candidate 'lists\ipset-all.txt'))) {
+        if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate 'lists\ipset-all.txt'))) {
             return $candidate
         }
     }
@@ -84,13 +86,13 @@ function Resolve-ZapretDirFromCmdLine {
 
 function Find-ZapretRoot {
     if (-not [string]::IsNullOrWhiteSpace($ZapretDir)) {
-        if (Test-Path (Join-Path $ZapretDir 'lists\ipset-all.txt')) {
+        if (Test-Path -LiteralPath (Join-Path $ZapretDir 'lists\ipset-all.txt')) {
             return $ZapretDir
         }
         Write-Warning "Specified ZapretDir does not contain lists\ipset-all.txt: $ZapretDir"
     }
 
-    if (Test-Path (Join-Path $scriptRoot 'lists\ipset-all.txt')) {
+    if (Test-Path -LiteralPath (Join-Path $scriptRoot 'lists\ipset-all.txt')) {
         return $scriptRoot
     }
 
@@ -146,14 +148,14 @@ function Invoke-CurlCheck {
         [int]$MinBytes = 0,
         [switch]$HeadOnly,
         [string[]]$AcceptedCodes = @('200'),
-        [int]$MaxTimeSec = 5
+        [int]$MaxTimeSec = 6
     )
     $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
     if (-not $curl) {
         return [PSCustomObject]@{ Ok = $false; Code = '000'; Ip = '-'; Bytes = 0; TimeSec = 0.0; Missing = $true }
     }
 
-    $args = @('-4', '--connect-timeout', '3', '--max-time', "$MaxTimeSec", '-s', '-o', 'NUL', '-w', '%{http_code} %{remote_ip} %{size_download} %{time_total}')
+    $args = @('-4', '--ssl-no-revoke', '--connect-timeout', '4', '--max-time', "$MaxTimeSec", '-s', '-o', 'NUL', '-w', '%{http_code} %{remote_ip} %{size_download} %{time_total}')
     if ($HeadOnly) {
         $args = @('-I') + $args
     }
@@ -169,15 +171,89 @@ function Invoke-CurlCheck {
     }
 
     $parts = ("$raw".Trim() -split '\s+')
-    $code  = if ($parts.Count -ge 1) { $parts[0] } else { '000' }
-    $ip    = if ($parts.Count -ge 2) { $parts[1] } else { '-' }
+    $code  = if ($parts.Count -ge 1 -and $parts[0]) { $parts[0] } else { '000' }
+    $ip    = if ($parts.Count -ge 2 -and $parts[1]) { $parts[1] } else { '-' }
     $bytes = [long]0
     $sec   = [double]0.0
     if ($parts.Count -ge 3) { [void][long]::TryParse($parts[2], [ref]$bytes) }
-    if ($parts.Count -ge 4) { [void][double]::TryParse($parts[3], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec) }
+    if ($parts.Count -ge 4) {
+        $timeNorm = $parts[3] -replace ',', '.'
+        [void][double]::TryParse($timeNorm, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec)
+    }
 
     $ok = ($exit -eq 0 -and ($AcceptedCodes -contains $code) -and $bytes -ge $MinBytes)
     return [PSCustomObject]@{ Ok = $ok; Code = $code; Ip = $ip; Bytes = $bytes; TimeSec = $sec; Missing = $false }
+}
+
+function Test-IpViaDotNetTls {
+    param(
+        [string]$Ip,
+        [string]$TestHost,
+        [string]$TestUrl,
+        [int]$MinBytes = 1000,
+        [int]$TimeoutMs = 5000
+    )
+    $tcp = $null
+    $ssl = $null
+    try {
+        $uri = [Uri]$TestUrl
+        $reqPath = if ($uri.PathAndQuery) { $uri.PathAndQuery } else { '/' }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $ar = $tcp.BeginConnect($Ip, 443, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(3500, $false) -or -not $tcp.Connected) {
+            throw 'TCP connect timeout'
+        }
+        $tcp.EndConnect($ar)
+
+        $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false)
+        $ssl.ReadTimeout = $TimeoutMs
+        $ssl.WriteTimeout = $TimeoutMs
+        $tlsProto = [System.Security.Authentication.SslProtocols]::Tls12
+        if ([Enum]::GetNames([System.Security.Authentication.SslProtocols]) -contains 'Tls13') {
+            $tlsProto = $tlsProto -bor [System.Security.Authentication.SslProtocols]::Tls13
+        }
+        $ssl.AuthenticateAsClient($TestHost, $null, $tlsProto, $false)
+
+        $req = "GET $reqPath HTTP/1.1`r`nHost: $TestHost`r`nUser-Agent: Mozilla/5.0`r`nAccept-Encoding: identity`r`nConnection: close`r`n`r`n"
+        $reqBytes = [System.Text.Encoding]::ASCII.GetBytes($req)
+        $ssl.Write($reqBytes, 0, $reqBytes.Length)
+        $ssl.Flush()
+
+        $ms = New-Object System.IO.MemoryStream
+        $buf = New-Object byte[] 8192
+        while ($true) {
+            $read = $ssl.Read($buf, 0, $buf.Length)
+            if ($read -le 0) { break }
+            $ms.Write($buf, 0, $read)
+        }
+        $sw.Stop()
+
+        $allBytes = $ms.ToArray()
+        $hdrEnd = -1
+        for ($i = 0; $i -le ($allBytes.Length - 4); $i++) {
+            if ($allBytes[$i] -eq 13 -and $allBytes[$i + 1] -eq 10 -and $allBytes[$i + 2] -eq 13 -and $allBytes[$i + 3] -eq 10) {
+                $hdrEnd = $i + 4
+                break
+            }
+        }
+        if ($hdrEnd -lt 0) {
+            return [PSCustomObject]@{ Ip = $Ip; Ok = $false; Code = '000'; Bytes = 0; TimeSec = 999.0; ExitCode = -1 }
+        }
+        $hdrText = [System.Text.Encoding]::ASCII.GetString($allBytes, 0, $hdrEnd)
+        $code = '000'
+        if ($hdrText -match '^HTTP/\d\.\d\s+(\d{3})') { $code = $Matches[1] }
+        $bodyLen = $allBytes.Length - $hdrEnd
+        $sec = [math]::Round($sw.Elapsed.TotalSeconds, 3)
+        $ok = ($code -eq '200' -and $bodyLen -ge $MinBytes)
+        return [PSCustomObject]@{ Ip = $Ip; Ok = $ok; Code = $code; Bytes = $bodyLen; TimeSec = $sec; ExitCode = 0 }
+    } catch {
+        return [PSCustomObject]@{ Ip = $Ip; Ok = $false; Code = '000'; Bytes = 0; TimeSec = 999.0; ExitCode = -1 }
+    } finally {
+        if ($ssl) { try { $ssl.Close() } catch {} }
+        if ($tcp) { try { $tcp.Close() } catch {} }
+    }
 }
 
 function Find-FastestIp {
@@ -186,86 +262,93 @@ function Find-FastestIp {
         [string]$TestHost,
         [string]$TestUrl,
         [int]$MinBytes = 1000,
-        [int]$MaxConcurrency = 8,
-        [int]$MaxTimeSec = 4
+        [int]$MaxConcurrency = 6,
+        [int]$MaxTimeSec = 7
     )
+    $working = @()
     $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
-    if (-not $curl) {
-        foreach ($ip in $Candidates) {
-            $c = New-Object System.Net.Sockets.TcpClient
-            try {
-                $sw = [System.Diagnostics.Stopwatch]::StartNew()
-                $ar = $c.BeginConnect($ip, 443, $null, $null)
-                if ($ar.AsyncWaitHandle.WaitOne(2500) -and $c.Connected) {
-                    $sw.Stop()
-                    $sec = [math]::Round($sw.Elapsed.TotalSeconds, 3)
-                    Write-Host "  $ip -> TCP 443 OK (${sec}s)" -ForegroundColor Green
-                    return [PSCustomObject]@{ Ip = $ip; TimeSec = $sec; Bytes = 0 }
-                }
-            } catch {} finally { $c.Close() }
-            Write-Host "  $ip -> failed" -ForegroundColor DarkGray
-        }
-        return $null
-    }
+    if ($curl) {
+        $pool = [runspacefactory]::CreateRunspacePool(1, $MaxConcurrency)
+        $pool.Open()
+        $jobs = @()
 
-    $pool = [runspacefactory]::CreateRunspacePool(1, $MaxConcurrency)
-    $pool.Open()
-    $jobs = @()
-
-    $workerScript = {
-        param($CurlPath, $Ip, $HostHeader, $Url, $MinSize, $TimeoutSec)
-        $ErrorActionPreference = 'Continue'
-        $raw = & $CurlPath -4 --connect-timeout 2 --max-time $TimeoutSec -s --resolve "${HostHeader}:443:${Ip}" -o NUL -w "%{http_code} %{size_download} %{time_total}" $Url 2>$null
-        $exit = $LASTEXITCODE
-        $parts = ("$raw".Trim() -split '\s+')
-        $code  = if ($parts.Count -ge 1) { $parts[0] } else { '000' }
-        $bytes = [long]0
-        $sec   = [double]999.0
-        if ($parts.Count -ge 2) { [void][long]::TryParse($parts[1], [ref]$bytes) }
-        if ($parts.Count -ge 3) { [void][double]::TryParse($parts[2], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec) }
-        $ok = ($exit -eq 0 -and $code -eq '200' -and $bytes -ge $MinSize)
-        return [PSCustomObject]@{
-            Ip      = $Ip
-            Ok      = $ok
-            Code    = $code
-            Bytes   = $bytes
-            TimeSec = $sec
-        }
-    }
-
-    try {
-        foreach ($ip in $Candidates) {
-            $ps = [powershell]::Create()
-            $ps.RunspacePool = $pool
-            [void]$ps.AddScript($workerScript).AddArgument($curl.Source).AddArgument($ip).AddArgument($TestHost).AddArgument($TestUrl).AddArgument($MinBytes).AddArgument($MaxTimeSec)
-            $jobs += [PSCustomObject]@{ Pipe = $ps; Handle = $ps.BeginInvoke() }
-        }
-
-        $results = @()
-        foreach ($j in $jobs) {
-            try {
-                $res = $j.Pipe.EndInvoke($j.Handle)
-                if ($res) { $results += $res }
-            } catch {
-                # ignore individual probe failure
-            } finally {
-                $j.Pipe.Dispose()
+        $workerScript = {
+            param($CurlPath, $Ip, $HostHeader, $Url, $MinSize, $TimeoutSec)
+            $ErrorActionPreference = 'Continue'
+            $raw = & $CurlPath -4 --ssl-no-revoke --connect-timeout 4 --max-time $TimeoutSec -s --resolve "${HostHeader}:443:${Ip}" -o NUL -w "%{http_code} %{size_download} %{time_total}" $Url 2>$null
+            $exit = $LASTEXITCODE
+            $parts = ("$raw".Trim() -split '\s+')
+            $code  = if ($parts.Count -ge 1 -and $parts[0]) { $parts[0] } else { '000' }
+            $bytes = [long]0
+            $sec   = [double]999.0
+            if ($parts.Count -ge 2) { [void][long]::TryParse($parts[1], [ref]$bytes) }
+            if ($parts.Count -ge 3) {
+                $timeNorm = $parts[2] -replace ',', '.'
+                [void][double]::TryParse($timeNorm, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec)
+            }
+            $ok = ($exit -eq 0 -and $code -eq '200' -and $bytes -ge $MinSize)
+            return [PSCustomObject]@{
+                Ip       = $Ip
+                Ok       = $ok
+                Code     = $code
+                Bytes    = $bytes
+                TimeSec  = $sec
+                ExitCode = $exit
             }
         }
-    } finally {
-        $pool.Close()
-        $pool.Dispose()
+
+        try {
+            foreach ($ip in $Candidates) {
+                $ps = [powershell]::Create()
+                $ps.RunspacePool = $pool
+                [void]$ps.AddScript($workerScript).AddArgument($curl.Source).AddArgument($ip).AddArgument($TestHost).AddArgument($TestUrl).AddArgument($MinBytes).AddArgument($MaxTimeSec)
+                $jobs += [PSCustomObject]@{ Pipe = $ps; Handle = $ps.BeginInvoke() }
+            }
+
+            $results = @()
+            foreach ($j in $jobs) {
+                try {
+                    $res = $j.Pipe.EndInvoke($j.Handle)
+                    if ($res) { $results += $res }
+                } catch {
+                    # ignore individual probe failure
+                } finally {
+                    $j.Pipe.Dispose()
+                }
+            }
+        } finally {
+            $pool.Close()
+            $pool.Dispose()
+        }
+
+        foreach ($r in $results) {
+            if ($r.Ok) {
+                $ms = [int][math]::Round($r.TimeSec * 1000)
+                $kb = [int][math]::Round($r.Bytes / 1024)
+                Write-Host "  $($r.Ip) -> OK (${ms} ms, ${kb} KB)" -ForegroundColor Green
+                $working += $r
+            } else {
+                Write-Host "  $($r.Ip) -> failed (HTTP $($r.Code), curl=$($r.ExitCode))" -ForegroundColor DarkGray
+            }
+        }
     }
 
-    $working = @()
-    foreach ($r in $results) {
-        if ($r.Ok) {
-            $ms = [int][math]::Round($r.TimeSec * 1000)
-            $kb = [int][math]::Round($r.Bytes / 1024)
-            Write-Host "  $($r.Ip) -> OK (${ms} ms, ${kb} KB)" -ForegroundColor Green
-            $working += $r
+    if ($working.Count -eq 0) {
+        if ($curl) {
+            Write-Host '  curl checks returned no working IPs; trying .NET TLS fallback...' -ForegroundColor Yellow
         } else {
-            Write-Host "  $($r.Ip) -> failed (HTTP $($r.Code))" -ForegroundColor DarkGray
+            Write-Host '  curl.exe not found; using .NET TLS fallback...' -ForegroundColor Yellow
+        }
+        foreach ($ip in $Candidates) {
+            $r = Test-IpViaDotNetTls -Ip $ip -TestHost $TestHost -TestUrl $TestUrl -MinBytes $MinBytes -TimeoutMs ($MaxTimeSec * 1000)
+            if ($r.Ok) {
+                $ms = [int][math]::Round($r.TimeSec * 1000)
+                $kb = [int][math]::Round($r.Bytes / 1024)
+                Write-Host "  [fallback] $($r.Ip) -> OK (${ms} ms, ${kb} KB)" -ForegroundColor Green
+                $working += $r
+            } else {
+                Write-Host "  [fallback] $($r.Ip) -> failed (HTTP $($r.Code))" -ForegroundColor DarkGray
+            }
         }
     }
 
@@ -724,7 +807,7 @@ function Invoke-Diagnostics {
                 $prevEap = $ErrorActionPreference
                 $ErrorActionPreference = 'Continue'
                 try {
-                    $v6Code = & $curl.Source -6 -I --connect-timeout 2 --max-time 2 -s -o NUL -w '%{http_code}' 'https://www.google.com/' 2>$null
+                    $v6Code = & $curl.Source -6 --ssl-no-revoke -I --connect-timeout 2 --max-time 2 -s -o NUL -w '%{http_code}' 'https://www.google.com/' 2>$null
                     $v6Ok = ($LASTEXITCODE -eq 0 -and "$v6Code".Trim() -eq '200')
                 } finally {
                     $ErrorActionPreference = $prevEap
@@ -841,7 +924,7 @@ function Test-MediaEndpoints {
     return $allOk
 }
 
-if (-not (Test-Path $hostsPath)) {
+if (-not (Test-Path -LiteralPath $hostsPath)) {
     throw "hosts file not found: $hostsPath"
 }
 
@@ -902,7 +985,7 @@ if ($UndoWarp) {
 
 if ($Check) {
     $zapretRoot = Find-ZapretRoot
-    $hasBlock = (Get-Content -Path $hostsPath -ErrorAction SilentlyContinue) -contains $beginMark
+    $hasBlock = (Get-Content -LiteralPath $hostsPath -ErrorAction SilentlyContinue) -contains $beginMark
     Write-Host "Zapret folder : $(if ($zapretRoot) { $zapretRoot } else { 'not detected' })"
     Write-Host "hosts block   : $(if ($hasBlock) { 'present' } else { 'absent' })"
     Write-Host ''
@@ -925,12 +1008,12 @@ if ($AutoHeal) {
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
 if ($Remove) {
-    $cur = Remove-FixBlock -Lines (Get-Content -Path $hostsPath)
+    $cur = Remove-FixBlock -Lines (Get-Content -LiteralPath $hostsPath)
     if ($DryRun) {
         Write-Host '[DryRun] Would remove ytimg-fix block from hosts and flush DNS.'
         exit 0
     }
-    Copy-Item -Path $hostsPath -Destination "$hostsPath.bak-$stamp"
+    Copy-Item -LiteralPath $hostsPath -Destination "$hostsPath.bak-$stamp"
     Write-Host "hosts backup: $hostsPath.bak-$stamp"
     Write-AsciiLines -Path $hostsPath -Lines $cur
     ipconfig /flushdns | Out-Null
@@ -958,7 +1041,7 @@ if (-not $DiscordOnly) {
     $ytimgDns = Get-DomainIPv4s -Domain 'i.ytimg.com'
     $imgDns   = Get-DomainIPv4s -Domain 'img.youtube.com'
     $ggphtDns = Get-DomainIPv4s -Domain 'yt3.ggpht.com'
-    $ytFallbacks = @('142.251.155.4', '142.251.153.4', '142.251.154.13', '173.194.73.119', '173.194.222.132', '64.233.165.119', '74.125.131.119')
+    $ytFallbacks = @('142.251.154.13', '142.251.151.4', '142.251.155.4', '142.251.153.4', '172.217.194.102', '142.250.74.110', '142.250.185.78', '173.194.73.119', '173.194.222.132', '64.233.165.119', '74.125.131.119')
 
     $ytCandidates = Merge-UniqueIps -RawIps ($ytDns + ($ytimgDns | Select-Object -First 4) + $imgDns + $ggphtDns + $ytFallbacks)
     $bestYt = Find-FastestIp -Candidates $ytCandidates -TestHost 'i.ytimg.com' -TestUrl 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg' -MinBytes 1000
@@ -1020,7 +1103,7 @@ if ($DryRun) {
     foreach ($line in $block) { Write-Host "    $line" }
     if ($zapretRoot) {
         $ipsetPath = Join-Path $zapretRoot 'lists\ipset-all.txt'
-        $txt = @(Get-Content -Path $ipsetPath -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $txt = @(Get-Content -LiteralPath $ipsetPath -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         $missing = @($ipsToAdd | Where-Object { $txt -notcontains $_ })
         if ($missing.Count -gt 0) {
             Write-Host "  ipset-all.txt ($ipsetPath): would append $($missing -join ', ')"
@@ -1032,19 +1115,19 @@ if ($DryRun) {
 }
 
 Write-Host '[4/6] Updating hosts...'
-Copy-Item -Path $hostsPath -Destination "$hostsPath.bak-$stamp"
+Copy-Item -LiteralPath $hostsPath -Destination "$hostsPath.bak-$stamp"
 Write-Host "  Backup: $hostsPath.bak-$stamp"
-$cur = Remove-FixBlock -Lines (Get-Content -Path $hostsPath)
+$cur = Remove-FixBlock -Lines (Get-Content -LiteralPath $hostsPath)
 Write-AsciiLines -Path $hostsPath -Lines ($cur + $block)
 Write-Host "  hosts updated ($($block.Count - 2) entries)."
 
 Write-Host '[5/6] Updating ipset-all.txt, flushing DNS & restarting zapret...'
 if ($zapretRoot) {
     $ipsetPath = Join-Path $zapretRoot 'lists\ipset-all.txt'
-    $txt = @(Get-Content -Path $ipsetPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $txt = @(Get-Content -LiteralPath $ipsetPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $missing = @($ipsToAdd | Where-Object { $txt -notcontains $_ })
     if ($missing.Count -gt 0) {
-        Copy-Item -Path $ipsetPath -Destination "$ipsetPath.bak-$stamp"
+        Copy-Item -LiteralPath $ipsetPath -Destination "$ipsetPath.bak-$stamp"
         Write-AsciiLines -Path $ipsetPath -Lines ($txt + $missing)
         Write-Host "  Added to ipset-all.txt: $($missing -join ', ') (backup: $ipsetPath.bak-$stamp)"
     } else {
