@@ -155,7 +155,7 @@ function Invoke-CurlCheck {
         return [PSCustomObject]@{ Ok = $false; Code = '000'; Ip = '-'; Bytes = 0; TimeSec = 0.0; Missing = $true }
     }
 
-    $args = @('-4', '--ssl-no-revoke', '--connect-timeout', '4', '--max-time', "$MaxTimeSec", '-s', '-o', 'NUL', '-w', '%{http_code} %{remote_ip} %{size_download} %{time_total}')
+    $args = @('-4', '--ssl-no-revoke', '--connect-timeout', '4', '--max-time', "$MaxTimeSec", '-s', '-o', 'NUL', '-w', '%{http_code}|%{remote_ip}|%{size_download}|%{time_total}')
     if ($HeadOnly) {
         $args = @('-I') + $args
     }
@@ -170,19 +170,19 @@ function Invoke-CurlCheck {
         $ErrorActionPreference = $prevEap
     }
 
-    $parts = ("$raw".Trim() -split '\s+')
-    $code  = if ($parts.Count -ge 1 -and $parts[0]) { $parts[0] } else { '000' }
-    $ip    = if ($parts.Count -ge 2 -and $parts[1]) { $parts[1] } else { '-' }
+    $parts = ("$raw".Trim() -split '\|')
+    $code  = if ($parts.Count -ge 1 -and $parts[0]) { $parts[0].Trim() } else { '000' }
+    $ip    = if ($parts.Count -ge 2 -and $parts[1] -and $parts[1].Trim()) { $parts[1].Trim() } else { '-' }
     $bytes = [long]0
     $sec   = [double]0.0
-    if ($parts.Count -ge 3) { [void][long]::TryParse($parts[2], [ref]$bytes) }
+    if ($parts.Count -ge 3) { [void][long]::TryParse($parts[2].Trim(), [ref]$bytes) }
     if ($parts.Count -ge 4) {
-        $timeNorm = $parts[3] -replace ',', '.'
+        $timeNorm = $parts[3].Trim() -replace ',', '.'
         [void][double]::TryParse($timeNorm, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec)
     }
 
     $ok = ($exit -eq 0 -and ($AcceptedCodes -contains $code) -and $bytes -ge $MinBytes)
-    return [PSCustomObject]@{ Ok = $ok; Code = $code; Ip = $ip; Bytes = $bytes; TimeSec = $sec; Missing = $false }
+    return [PSCustomObject]@{ Ok = $ok; Code = $code; Ip = $ip; Bytes = $bytes; TimeSec = $sec; ExitCode = $exit; Missing = $false }
 }
 
 function Test-IpViaDotNetTls {
@@ -447,81 +447,210 @@ function Get-WarpSettingsInfo {
     }
 }
 
-function Test-PortInRangeSpec {
-    param([string]$RangeSpec, [int]$Port)
-    if ([string]::IsNullOrWhiteSpace($RangeSpec)) { return $false }
-    foreach ($tok in ($RangeSpec -split ',')) {
-        $t = $tok.Trim()
-        if ($t -match '^(\d+)$') {
-            if ([int]$Matches[1] -eq $Port) { return $true }
-        } elseif ($t -match '^(\d+)-(\d+)$') {
-            $lo = [int]$Matches[1]; $hi = [int]$Matches[2]
-            if ($Port -ge $lo -and $Port -le $hi) { return $true }
+function Find-ActiveVpnAdapters {
+    $names = New-Object System.Collections.Generic.List[string]
+    try {
+        $up = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }
+        foreach ($ad in $up) {
+            if ($ad.InterfaceDescription -match 'VirtualBox|VMware|Hyper-V|Loopback|Npcap') { continue }
+            if ($ad.InterfaceDescription -match 'Wintun|WireGuard|TAP-Windows|OpenVPN|Cloudflare WARP|Amnezia|Proton|Outline|Radmin|Tailscale|ZeroTier|Tun' -or
+                $ad.Name -match 'VPN|WARP|WireGuard|Amnezia|Outline') {
+                $names.Add($ad.Name)
+            }
+        }
+    } catch {}
+    return ,($names.ToArray())
+}
+
+function Get-ConflictingHostsEntries {
+    param([string[]]$Lines, [string[]]$TargetHosts)
+    $targetSet = New-Object System.Collections.Generic.HashSet[string] ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($h in $TargetHosts) { [void]$targetSet.Add($h) }
+
+    $conflicts = @()
+    $inOwn = $false
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $raw = $Lines[$i]
+        if ($raw -eq $beginMark) { $inOwn = $true; continue }
+        if ($raw -eq $endMark)   { $inOwn = $false; continue }
+        if ($inOwn) { continue }
+
+        $noComment = ($raw -replace '#.*$', '').Trim()
+        if ([string]::IsNullOrWhiteSpace($noComment)) { continue }
+        $tokens = $noComment -split '\s+'
+        if ($tokens.Count -lt 2) { continue }
+
+        $matched = @()
+        for ($j = 1; $j -lt $tokens.Count; $j++) {
+            if ($targetSet.Contains($tokens[$j])) {
+                $matched += $tokens[$j]
+            }
+        }
+        if ($matched.Count -gt 0) {
+            $conflicts += [PSCustomObject]@{
+                LineNumber   = ($i + 1)
+                Line         = $raw.Trim()
+                MatchedHosts = $matched
+            }
         }
     }
+    return $conflicts
+}
+
+function CommentOut-ConflictingHostsEntries {
+    param([string[]]$Lines, [string[]]$TargetHosts)
+    $targetSet = New-Object System.Collections.Generic.HashSet[string] ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($h in $TargetHosts) { [void]$targetSet.Add($h) }
+
+    $out = New-Object System.Collections.Generic.List[string]
+    $disabledLines = New-Object System.Collections.Generic.List[string]
+    $inOwn = $false
+    foreach ($raw in $Lines) {
+        if ($raw -eq $beginMark) { $inOwn = $true; $out.Add($raw); continue }
+        if ($raw -eq $endMark)   { $inOwn = $false; $out.Add($raw); continue }
+        if ($inOwn) { $out.Add($raw); continue }
+
+        $noComment = ($raw -replace '#.*$', '').Trim()
+        $hasMatch = $false
+        if (-not [string]::IsNullOrWhiteSpace($noComment)) {
+            $tokens = $noComment -split '\s+'
+            if ($tokens.Count -ge 2) {
+                for ($j = 1; $j -lt $tokens.Count; $j++) {
+                    if ($targetSet.Contains($tokens[$j])) { $hasMatch = $true; break }
+                }
+            }
+        }
+        if ($hasMatch) {
+            $out.Add("# [ytimg-fix disabled duplicate] $raw")
+            $disabledLines.Add($raw.Trim())
+        } else {
+            $out.Add($raw)
+        }
+    }
+    return [PSCustomObject]@{
+        Lines         = $out.ToArray()
+        DisabledCount = $disabledLines.Count
+        DisabledLines = $disabledLines.ToArray()
+    }
+}
+
+function Test-Win11SystemDoh {
+    try {
+        $base = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters'
+        if (-not (Test-Path -LiteralPath $base)) { return $false }
+        $ifKeys = Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue
+        foreach ($k in $ifKeys) {
+            $dohRoot = Join-Path $k.PSPath 'DohInterfaceSettings\Doh'
+            if (Test-Path -LiteralPath $dohRoot) {
+                $servers = Get-ChildItem -LiteralPath $dohRoot -ErrorAction SilentlyContinue
+                foreach ($s in $servers) {
+                    $props = Get-ItemProperty -LiteralPath $s.PSPath -ErrorAction SilentlyContinue
+                    if ($props) {
+                        $flags = 0
+                        if ($null -ne $props.DohFlags) { $flags = [int]$props.DohFlags }
+                        if ((($flags -band 1) -ne 0) -or -not [string]::IsNullOrWhiteSpace($props.DohTemplate)) {
+                            return $true
+                        }
+                    }
+                }
+            }
+        }
+    } catch {}
     return $false
 }
 
-function Merge-PortRangeSpec {
-    param([string]$Existing, [int[]]$RequiredPorts)
+function Merge-PortTokenList {
+    param([string]$Existing, [string[]]$RequiredTokens)
     if ([string]::IsNullOrWhiteSpace($Existing) -or $Existing.Trim() -eq '12') {
-        return ($RequiredPorts -join ',')
+        return ($RequiredTokens -join ',')
     }
-    $parts = New-Object System.Collections.Generic.List[string]
+
+    $intervals = New-Object System.Collections.Generic.List[object]
+    $rawTokens = @()
     foreach ($tok in ($Existing -split ',')) {
         $t = $tok.Trim()
-        if ($t -and $t -ne '12') {
-            $parts.Add($t)
+        if ($t -and $t -ne '12') { $rawTokens += $t }
+    }
+    foreach ($tok in $RequiredTokens) {
+        $t = $tok.Trim()
+        if ($t -and $t -ne '12') { $rawTokens += $t }
+    }
+
+    foreach ($t in $rawTokens) {
+        if ($t -match '^(\d+)$') {
+            $p = [int]$Matches[1]
+            $intervals.Add([PSCustomObject]@{ Lo = $p; Hi = $p })
+        } elseif ($t -match '^(\d+)-(\d+)$') {
+            $lo = [int]$Matches[1]; $hi = [int]$Matches[2]
+            if ($lo -gt $hi) { $tmp = $lo; $lo = $hi; $hi = $tmp }
+            $intervals.Add([PSCustomObject]@{ Lo = $lo; Hi = $hi })
         }
     }
-    $cleanExisting = $parts -join ','
-    foreach ($p in $RequiredPorts) {
-        if (-not (Test-PortInRangeSpec -RangeSpec $cleanExisting -Port $p)) {
-            $parts.Add("$p")
+    if ($intervals.Count -eq 0) { return ($RequiredTokens -join ',') }
+
+    $sorted = $intervals | Sort-Object Lo, Hi
+    $merged = New-Object System.Collections.Generic.List[object]
+    $curLo = $sorted[0].Lo
+    $curHi = $sorted[0].Hi
+    for ($i = 1; $i -lt $sorted.Count; $i++) {
+        $next = $sorted[$i]
+        if ($next.Lo -le ($curHi + 1)) {
+            if ($next.Hi -gt $curHi) { $curHi = $next.Hi }
+        } else {
+            $merged.Add([PSCustomObject]@{ Lo = $curLo; Hi = $curHi })
+            $curLo = $next.Lo
+            $curHi = $next.Hi
         }
     }
-    return ($parts -join ',')
+    $merged.Add([PSCustomObject]@{ Lo = $curLo; Hi = $curHi })
+
+    $outTokens = foreach ($m in $merged) {
+        if ($m.Lo -eq $m.Hi) { "$($m.Lo)" } else { "$($m.Lo)-$($m.Hi)" }
+    }
+    return ($outTokens -join ',')
 }
 
 function Update-ZapretServiceImagePathForWarp {
     param([string]$ImagePath)
     $updated = $ImagePath
+    $reqTcp = @('853')
+    $reqUdp = @('500', '854-995', '1002-7559')
 
     $updated = [regex]::Replace($updated, '(--wf-tcp(?:-out)?=)([^\s]+)', {
         param($m)
-        $merged = Merge-PortRangeSpec -Existing $m.Groups[2].Value -RequiredPorts @(853)
+        $merged = Merge-PortTokenList -Existing $m.Groups[2].Value -RequiredTokens $reqTcp
         return $m.Groups[1].Value + $merged
     })
 
     $updated = [regex]::Replace($updated, '(--wf-udp(?:-out)?=)([^\s]+)', {
         param($m)
-        $merged = Merge-PortRangeSpec -Existing $m.Groups[2].Value -RequiredPorts @(500, 1701, 2408, 4500)
+        $merged = Merge-PortTokenList -Existing $m.Groups[2].Value -RequiredTokens $reqUdp
         return $m.Groups[1].Value + $merged
     })
 
     if ($updated -match '--name="GameFilter TCP"\s+--filter-tcp=') {
         $updated = [regex]::Replace($updated, '(--name="GameFilter TCP"\s+--filter-tcp=)([^\s]+)', {
             param($m)
-            $merged = Merge-PortRangeSpec -Existing $m.Groups[2].Value -RequiredPorts @(853)
+            $merged = Merge-PortTokenList -Existing $m.Groups[2].Value -RequiredTokens $reqTcp
             return $m.Groups[1].Value + $merged
         })
     } else {
         $updated = [regex]::Replace($updated, '(--filter-tcp=)(12)(?=\s|$)', {
             param($m)
-            return $m.Groups[1].Value + '853'
+            return $m.Groups[1].Value + ($reqTcp -join ',')
         })
     }
 
     if ($updated -match '--name="GameFilter UDP"\s+--filter-udp=') {
         $updated = [regex]::Replace($updated, '(--name="GameFilter UDP"\s+--filter-udp=)([^\s]+)', {
             param($m)
-            $merged = Merge-PortRangeSpec -Existing $m.Groups[2].Value -RequiredPorts @(500, 1701, 2408, 4500)
+            $merged = Merge-PortTokenList -Existing $m.Groups[2].Value -RequiredTokens $reqUdp
             return $m.Groups[1].Value + $merged
         })
     } else {
         $updated = [regex]::Replace($updated, '(--filter-udp=)(12)(?=\s|$)', {
             param($m)
-            return $m.Groups[1].Value + '500,1701,2408,4500'
+            return $m.Groups[1].Value + ($reqUdp -join ',')
         })
     }
 
@@ -604,8 +733,8 @@ function Invoke-FixWarp {
                 elseif ($line -match '^\s*udp\s*=\s*(.+)$') { $curUdp = $Matches[1].Trim() }
             }
         }
-        $newTcp = Merge-PortRangeSpec -Existing $curTcp -RequiredPorts @(853)
-        $newUdp = Merge-PortRangeSpec -Existing $curUdp -RequiredPorts @(500, 1701, 2408, 4500)
+        $newTcp = Merge-PortTokenList -Existing $curTcp -RequiredTokens @('853')
+        $newUdp = Merge-PortTokenList -Existing $curUdp -RequiredTokens @('500', '854-995', '1002-7559')
         $gfLines = @('mode=all', "tcp=$newTcp", "udp=$newUdp")
 
         if ($IsDryRun) {
@@ -663,7 +792,7 @@ function Invoke-FixWarp {
                 }
             }
         } else {
-            Write-Host '  Note: zapret is not installed as a Windows service. If you launch zapret via .bat, enable GameFilter (TCP 853, UDP 500,1701,2408,4500) and restart its window.' -ForegroundColor Yellow
+            Write-Host '  Note: zapret is not installed as a Windows service. If you launch zapret via .bat, enable GameFilter (TCP 853, UDP 500,854-995,1002-7559) and restart its window.' -ForegroundColor Yellow
         }
     } else {
         Write-Host '  Skipped zapret rules (zapret folder not detected).'
@@ -675,6 +804,7 @@ function Invoke-FixWarp {
         Write-Host '  1. Disconnect any other VPN first.'
         Write-Host '  2. Wait ~15-20s if you use an auto VPN/zapret switcher so zapret is Running.'
         Write-Host '  3. Connect in Cloudflare WARP (mode is set to 1.1.1.1 with WARP / HTTPS).'
+        Write-Host '  Tip: If default WARP server is still blocked by your ISP, try: warp-cli tunnel endpoint set 162.159.193.1:2408 (or AmneziaWG).'
     }
 }
 
@@ -794,6 +924,27 @@ function Invoke-Diagnostics {
         Write-Host '  [OK]   No custom browser Secure DNS (DoH) overrides detected.' -ForegroundColor Green
     }
 
+    if (Test-Win11SystemDoh) {
+        Write-Host '  [WARN] Windows 11 system DNS-over-HTTPS (DoH) is enabled on a network adapter. OS-level DoH can bypass or conflict with custom DNS/hosts rules.' -ForegroundColor Yellow
+    }
+
+    if (Test-Path -LiteralPath $hostsPath) {
+        $allTrackedHosts = $ytCoreHosts + @('yt3.ggpht.com', 'yt4.ggpht.com', 'yt3.googleusercontent.com', 's.ytimg.com', 'i2.ytimg.com', 'i3.ytimg.com') + $discordHosts
+        $conflicts = Get-ConflictingHostsEntries -Lines (Get-Content -LiteralPath $hostsPath -ErrorAction SilentlyContinue) -TargetHosts $allTrackedHosts
+        if ($conflicts.Count -gt 0) {
+            Write-Host "  [WARN] Found $($conflicts.Count) conflicting entry(ies) OUTSIDE ytimg-fix block in hosts (Windows uses the FIRST match top-down!):" -ForegroundColor Yellow
+            foreach ($c in ($conflicts | Select-Object -First 5)) {
+                Write-Host "         Line $($c.LineNumber): $($c.Line)" -ForegroundColor Yellow
+            }
+            Write-Host '         Run option 1 (Fix YouTube + Discord) to auto-disable duplicates, or remove them manually.' -ForegroundColor Yellow
+        }
+    }
+
+    $activeVpns = Find-ActiveVpnAdapters
+    if ($activeVpns.Count -gt 0) {
+        Write-Host "  [WARN] Active VPN adapter(s) detected: $($activeVpns -join ', '). Turn off VPN while applying/testing zapret fixes." -ForegroundColor Yellow
+    }
+
     try {
         $upAdapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }
         $v6Enabled = $false
@@ -868,6 +1019,8 @@ function Test-MediaEndpoints {
     )
 
     $allOk = $true
+    $iYtimgFailed = $false
+    $subYtimgOk = $false
     if (-not $SkipYouTube) {
         $ytTests = @(
             @('https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg', 1000),
@@ -886,22 +1039,31 @@ function Test-MediaEndpoints {
 
         foreach ($t in $ytTests) {
             $u = $t[0]; $minB = $t[1]
-            $r = Invoke-CurlCheck -Url $u -MinBytes $minB -AcceptedCodes @('200') -MaxTimeSec 5
+            $r = Invoke-CurlCheck -Url $u -MinBytes $minB -AcceptedCodes @('200') -MaxTimeSec 6
             if ($r.Ok) {
                 $kb = [math]::Round($r.Bytes / 1024, 1)
                 Write-Host "  [OK]   $u -> HTTP $($r.Code) ($($r.Ip), ${kb} KB, $($r.TimeSec)s)" -ForegroundColor Green
+                if ($u -notlike 'https://i.ytimg.com/*') { $subYtimgOk = $true }
             } else {
-                Write-Host "  [FAIL] $u -> HTTP $($r.Code) ($($r.Ip), $($r.Bytes) B, $($r.TimeSec)s)" -ForegroundColor Red
+                Write-Host "  [FAIL] $u -> HTTP $($r.Code) ($($r.Ip), $($r.Bytes) B, $($r.TimeSec)s, curl=$($r.ExitCode))" -ForegroundColor Red
                 $allOk = $false
+                if ($u -like 'https://i.ytimg.com/*') { $iYtimgFailed = $true }
             }
+        }
+
+        if ($iYtimgFailed -and $subYtimgOk) {
+            Write-Host ''
+            Write-Host '  [ACTION REQUIRED] i1/i4/i9.ytimg.com work, but i.ytimg.com is still blocked by ISP DPI!' -ForegroundColor Yellow
+            Write-Host '  Changing IP alone will NOT fix SNI filtering on i.ytimg.com. Open zapret service.bat and switch' -ForegroundColor Yellow
+            Write-Host '  to another strategy (e.g. "general (SIMPLE FAKE)", "ALT", "ALT2", or "FAKE TLS AUTO"), then re-run this fix.' -ForegroundColor Yellow
         }
     }
 
     if (-not $SkipDiscord) {
-        $rMedia = Invoke-CurlCheck -Url 'https://media.discordapp.net/assets/og_img_discord_home.png' -MinBytes 100000 -AcceptedCodes @('200') -MaxTimeSec 6
-        $rCdn   = Invoke-CurlCheck -Url 'https://cdn.discordapp.com/assets/og_img_discord_home.png' -MinBytes 100000 -AcceptedCodes @('200') -MaxTimeSec 6
-        $rExt1  = Invoke-CurlCheck -Url 'https://images-ext-1.discordapp.net/' -HeadOnly -MinBytes 0 -AcceptedCodes @('200', '401', '403', '404') -MaxTimeSec 5
-        $rApi   = Invoke-CurlCheck -Url 'https://discord.com/api/v9/experiments' -MinBytes 100 -AcceptedCodes @('200') -MaxTimeSec 5
+        $rMedia = Invoke-CurlCheck -Url 'https://media.discordapp.net/assets/og_img_discord_home.png' -MinBytes 100000 -AcceptedCodes @('200') -MaxTimeSec 8
+        $rCdn   = Invoke-CurlCheck -Url 'https://cdn.discordapp.com/assets/og_img_discord_home.png' -MinBytes 100000 -AcceptedCodes @('200') -MaxTimeSec 8
+        $rExt1  = Invoke-CurlCheck -Url 'https://images-ext-1.discordapp.net/' -HeadOnly -MinBytes 0 -AcceptedCodes @('200', '401', '403', '404') -MaxTimeSec 6
+        $rApi   = Invoke-CurlCheck -Url 'https://discord.com/api/v9/experiments' -MinBytes 100 -AcceptedCodes @('200') -MaxTimeSec 6
 
         $dcResults = @(
             @('https://media.discordapp.net/assets/og_img_discord_home.png', $rMedia, $true),
@@ -915,7 +1077,7 @@ function Test-MediaEndpoints {
                 $sizeStr = if ($showKb) { "$([math]::Round($r.Bytes / 1024, 1)) KB, " } else { '' }
                 Write-Host "  [OK]   $u -> HTTP $($r.Code) ($($r.Ip), ${sizeStr}$($r.TimeSec)s)" -ForegroundColor Green
             } else {
-                Write-Host "  [FAIL] $u -> HTTP $($r.Code) ($($r.Ip), $($r.Bytes) B, $($r.TimeSec)s)" -ForegroundColor Red
+                Write-Host "  [FAIL] $u -> HTTP $($r.Code) ($($r.Ip), $($r.Bytes) B, $($r.TimeSec)s, curl=$($r.ExitCode))" -ForegroundColor Red
                 $allOk = $false
             }
         }
@@ -1025,12 +1187,24 @@ if ($Remove) {
     exit 0
 }
 
-Write-Host '[1/6] Detecting zapret...'
+Write-Host '[1/6] Detecting zapret & pre-flight environment...'
 $zapretRoot = Find-ZapretRoot
 if ($zapretRoot) {
     Write-Host "  Found zapret: $zapretRoot"
 } else {
     Write-Warning '  zapret folder was not auto-detected. hosts will still be updated, but ipset-all.txt will be skipped (pass -ZapretDir or put script in zapret root).'
+}
+
+$preVpns = Find-ActiveVpnAdapters
+if ($preVpns.Count -gt 0) {
+    Write-Warning "  Active VPN adapter(s) detected: $($preVpns -join ', '). IP probes through a VPN pick VPN-side IPs that may fail without VPN! Turn off VPN first if results look wrong."
+}
+
+$preSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+$preWinws = Get-Process -Name 'winws2', 'winws' -ErrorAction SilentlyContinue
+$runningBatOnly = ((-not $preSvc -or $preSvc.Status -ne 'Running') -and ($null -ne $preWinws))
+if ((-not $preSvc -or $preSvc.Status -ne 'Running') -and -not $preWinws) {
+    Write-Warning '  zapret is NOT running right now! Start zapret (service.bat or general*.bat) first, otherwise blocked CDN IPs may fail all probes.'
 }
 
 $ytSelected = $null
@@ -1046,21 +1220,25 @@ if (-not $DiscordOnly) {
     $ytCandidates = Merge-UniqueIps -RawIps ($ytDns + ($ytimgDns | Select-Object -First 4) + $imgDns + $ggphtDns + $ytFallbacks)
     $bestYt = Find-FastestIp -Candidates $ytCandidates -TestHost 'i.ytimg.com' -TestUrl 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg' -MinBytes 1000
     if (-not $bestYt) {
-        throw 'No working IPv4 found for YouTube thumbnails (i.ytimg.com).'
-    }
-    $ytSelected = $bestYt.Ip
-    $ytHostsToFix = @($ytCoreHosts)
-
-    Write-Host '  Checking optional YouTube avatar/asset hosts...'
-    foreach ($pair in $ytOptionalChecks) {
-        $optHost = $pair[0]; $optUrl = $pair[1]
-        $optRes = Invoke-CurlCheck -Url $optUrl -MinBytes 100 -AcceptedCodes @('200') -MaxTimeSec 3
-        if (-not $optRes.Ok) {
-            Write-Host "    $optHost is unreachable -> will add to hosts" -ForegroundColor Yellow
-            $ytHostsToFix += $optHost
+        if ($YouTubeOnly) {
+            throw 'No working IPv4 found for YouTube thumbnails (i.ytimg.com). Make sure zapret is running, disconnect VPN, and try another zapret strategy.'
         }
+        Write-Warning 'No working IPv4 found for YouTube thumbnails (i.ytimg.com). Will still try Discord.'
+    } else {
+        $ytSelected = $bestYt.Ip
+        $ytHostsToFix = @($ytCoreHosts)
+
+        Write-Host '  Checking optional YouTube avatar/asset hosts...'
+        foreach ($pair in $ytOptionalChecks) {
+            $optHost = $pair[0]; $optUrl = $pair[1]
+            $optRes = Invoke-CurlCheck -Url $optUrl -MinBytes 100 -AcceptedCodes @('200') -MaxTimeSec 3
+            if (-not $optRes.Ok) {
+                Write-Host "    $optHost is unreachable -> will add to hosts" -ForegroundColor Yellow
+                $ytHostsToFix += $optHost
+            }
+        }
+        Write-Host "  Selected YouTube IP: $ytSelected ($([int][math]::Round($bestYt.TimeSec * 1000)) ms)" -ForegroundColor Cyan
     }
-    Write-Host "  Selected YouTube IP: $ytSelected ($([int][math]::Round($bestYt.TimeSec * 1000)) ms)" -ForegroundColor Cyan
 } else {
     Write-Host '[2/6] Skipping YouTube (-DiscordOnly).'
 }
@@ -1068,20 +1246,32 @@ if (-not $DiscordOnly) {
 $discordSelected = $null
 if (-not $YouTubeOnly) {
     Write-Host '[3/6] Finding fastest IPv4 for Discord media (parallel, >100KB check)...'
-    $dcPool = @('162.159.133.233', '162.159.128.233', '162.159.135.233', '162.159.134.233', '162.159.138.232', '162.159.137.232', '162.159.135.232', '162.159.136.232')
+    $dcPool = @('162.159.129.233', '162.159.130.233', '162.159.133.233', '162.159.128.233', '162.159.134.233', '162.159.135.233', '162.159.136.233', '162.159.137.233', '162.159.138.233', '162.159.138.232', '162.159.137.232', '162.159.135.232', '162.159.136.232')
     $dcCdnDns = Get-DomainIPv4s -Domain 'cdn.discordapp.com'
     $dcMainDns = Get-DomainIPv4s -Domain 'discord.com'
     $dcCandidates = Merge-UniqueIps -RawIps ($dcPool + $dcCdnDns + $dcMainDns)
 
-    $bestDc = Find-FastestIp -Candidates $dcCandidates -TestHost 'media.discordapp.net' -TestUrl 'https://media.discordapp.net/assets/og_img_discord_home.png' -MinBytes 100000 -MaxTimeSec 5
+    $bestDc = Find-FastestIp -Candidates $dcCandidates -TestHost 'media.discordapp.net' -TestUrl 'https://media.discordapp.net/assets/og_img_discord_home.png' -MinBytes 100000 -MaxTimeSec 10
     if (-not $bestDc) {
-        throw 'No working IPv4 found for Discord media (media.discordapp.net).'
+        if ($DiscordOnly) {
+            throw 'No working IPv4 found for Discord media (media.discordapp.net).'
+        }
+        Write-Warning 'No working IPv4 found for Discord media (media.discordapp.net). Continuing with YouTube only.'
+    } else {
+        $discordSelected = $bestDc.Ip
+        Write-Host "  Selected Discord IP: $discordSelected ($([int][math]::Round($bestDc.TimeSec * 1000)) ms)" -ForegroundColor Cyan
     }
-    $discordSelected = $bestDc.Ip
-    Write-Host "  Selected Discord IP: $discordSelected ($([int][math]::Round($bestDc.TimeSec * 1000)) ms)" -ForegroundColor Cyan
 } else {
     Write-Host '[3/6] Skipping Discord (-YouTubeOnly).'
 }
+
+if (-not $ytSelected -and -not $discordSelected) {
+    throw 'Neither YouTube nor Discord found any working IPv4. Ensure zapret is running, disconnect any VPN, and try switching zapret strategy (service.bat).'
+}
+
+$hostsPlanned = @()
+if ($ytSelected)      { $hostsPlanned += $ytHostsToFix }
+if ($discordSelected) { $hostsPlanned += $discordHosts }
 
 $block = @($beginMark)
 if ($ytSelected) {
@@ -1096,9 +1286,28 @@ $ipsToAdd = @()
 if ($ytSelected)      { $ipsToAdd += $ytSelected }
 if ($discordSelected) { $ipsToAdd += $discordSelected }
 
+$needYtHostlistEnsure = $false
+if ($zapretRoot -and -not $DiscordOnly) {
+    $listsDir = Join-Path $zapretRoot 'lists'
+    $combinedHl = ''
+    foreach ($lf in @('list-google.txt', 'list-general.txt', 'list-general-user.txt')) {
+        $lp = Join-Path $listsDir $lf
+        if (Test-Path -LiteralPath $lp) {
+            $combinedHl += "`n" + (Get-Content -LiteralPath $lp -Raw -ErrorAction SilentlyContinue)
+        }
+    }
+    if ($combinedHl -notmatch 'ytimg\.com') {
+        $needYtHostlistEnsure = $true
+    }
+}
+
 if ($DryRun) {
     Write-Host ''
     Write-Host '[DryRun] Planned changes (no files were modified):' -ForegroundColor Cyan
+    $dryConflicts = Get-ConflictingHostsEntries -Lines (Get-Content -LiteralPath $hostsPath -ErrorAction SilentlyContinue) -TargetHosts $hostsPlanned
+    if ($dryConflicts.Count -gt 0) {
+        Write-Host "  hosts duplicates: would comment out $($dryConflicts.Count) conflicting line(s) outside ytimg-fix block" -ForegroundColor Yellow
+    }
     Write-Host "  hosts ($hostsPath):"
     foreach ($line in $block) { Write-Host "    $line" }
     if ($zapretRoot) {
@@ -1110,6 +1319,9 @@ if ($DryRun) {
         } else {
             Write-Host "  ipset-all.txt ($ipsetPath): all selected IPs already present"
         }
+        if ($needYtHostlistEnsure) {
+            Write-Host "  list-general-user.txt: would append ytimg.com, i.ytimg.com"
+        }
     }
     exit 0
 }
@@ -1118,10 +1330,17 @@ Write-Host '[4/6] Updating hosts...'
 Copy-Item -LiteralPath $hostsPath -Destination "$hostsPath.bak-$stamp"
 Write-Host "  Backup: $hostsPath.bak-$stamp"
 $cur = Remove-FixBlock -Lines (Get-Content -LiteralPath $hostsPath)
-Write-AsciiLines -Path $hostsPath -Lines ($cur + $block)
+$cleanRes = CommentOut-ConflictingHostsEntries -Lines $cur -TargetHosts $hostsPlanned
+if ($cleanRes.DisabledCount -gt 0) {
+    Write-Host "  Disabled $($cleanRes.DisabledCount) conflicting hosts line(s) above ytimg-fix block:" -ForegroundColor Yellow
+    foreach ($dl in $cleanRes.DisabledLines) {
+        Write-Host "    # [disabled] $dl" -ForegroundColor Yellow
+    }
+}
+Write-AsciiLines -Path $hostsPath -Lines ($cleanRes.Lines + $block)
 Write-Host "  hosts updated ($($block.Count - 2) entries)."
 
-Write-Host '[5/6] Updating ipset-all.txt, flushing DNS & restarting zapret...'
+Write-Host '[5/6] Updating zapret lists, flushing DNS & restarting zapret...'
 if ($zapretRoot) {
     $ipsetPath = Join-Path $zapretRoot 'lists\ipset-all.txt'
     $txt = @(Get-Content -LiteralPath $ipsetPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -1132,6 +1351,20 @@ if ($zapretRoot) {
         Write-Host "  Added to ipset-all.txt: $($missing -join ', ') (backup: $ipsetPath.bak-$stamp)"
     } else {
         Write-Host "  Selected IPs already in $ipsetPath"
+    }
+
+    if ($needYtHostlistEnsure) {
+        $lguPath = Join-Path $zapretRoot 'lists\list-general-user.txt'
+        $lguLines = @()
+        if (Test-Path -LiteralPath $lguPath) {
+            Copy-Item -LiteralPath $lguPath -Destination "$lguPath.bak-$stamp"
+            $lguLines = @(Get-Content -LiteralPath $lguPath -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        }
+        $toEnsure = @('ytimg.com', 'i.ytimg.com') | Where-Object { $lguLines -notcontains $_ }
+        if ($toEnsure.Count -gt 0) {
+            Write-AsciiLines -Path $lguPath -Lines ($lguLines + $toEnsure)
+            Write-Host "  Added missing domains to list-general-user.txt: $($toEnsure -join ', ')"
+        }
     }
 } else {
     Write-Host '  Skipped ipset-all.txt (zapret folder not detected).'
@@ -1149,12 +1382,15 @@ if (-not $NoRestart) {
 }
 
 Write-Host '[6/6] Verifying YouTube & Discord media...'
-$verified = Test-MediaEndpoints -YouTubeHostsToCheck $ytHostsToFix -SkipYouTube:$DiscordOnly -SkipDiscord:$YouTubeOnly
+$verified = Test-MediaEndpoints -YouTubeHostsToCheck $ytHostsToFix -SkipYouTube:(-not $ytSelected) -SkipDiscord:(-not $discordSelected)
 Invoke-Diagnostics -DetectedZapretRoot $zapretRoot
 
 Write-Host ''
+if ($runningBatOnly) {
+    Write-Host '[IMPORTANT] zapret is running from a .bat window, not a Windows service - close and re-open your zapret .bat window now so new lists take effect!' -ForegroundColor Yellow
+}
 if ($verified) {
     Write-Host 'Done! Refresh YouTube with Ctrl+F5 and Discord with Ctrl+R (or restart Discord from tray).' -ForegroundColor Green
 } else {
-    Write-Warning 'Some checks failed. Review Diagnostics above (especially browser Secure DNS / DoH).'
+    Write-Warning 'Some checks failed. Review Diagnostics / [ACTION REQUIRED] notices above.'
 }

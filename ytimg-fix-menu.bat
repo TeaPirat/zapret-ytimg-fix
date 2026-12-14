@@ -22,8 +22,9 @@ cd /d "%~dp0"
 :menu
 cls
 echo ==================================================
-echo   zapret-ytimg-fix v2.4 - Menu
+echo   zapret-ytimg-fix v2.5 - Menu
 echo ==================================================
+echo   Tip: Turn OFF VPN first and make sure zapret is running.
 echo.
 echo   1. Fix YouTube + Discord (recommended)
 echo   2. Fix YouTube only
