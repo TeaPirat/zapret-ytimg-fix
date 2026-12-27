@@ -29,6 +29,10 @@ if /i "%_YTF_CMD%"=="autostart" goto :run_autostart
 if /i "%_YTF_CMD%"=="autostart-remove" goto :run_autostart_remove
 if /i "%_YTF_CMD%"=="warp" goto :run_warp
 if /i "%_YTF_CMD%"=="warp-undo" goto :run_warp_undo
+if /i "%_YTF_CMD%"=="strategy" goto :run_strategy
+if /i "%_YTF_CMD%"=="site" goto :run_site
+if /i "%_YTF_CMD%"=="ipv4" goto :run_ipv4
+if /i "%_YTF_CMD%"=="ipv4-remove" goto :run_ipv4_remove
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1"
 goto :done
 
@@ -66,6 +70,34 @@ goto :done
 
 :run_warp_undo
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -UndoWarp
+goto :done
+
+:run_strategy
+if /i "%~2"=="all" goto :run_strategy_all
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -TestStrategies
+goto :done
+
+:run_strategy_all
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -TestStrategies -All
+goto :done
+
+:run_site
+if "%~2"=="" goto :site_usage
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -Site "%~2"
+goto :done
+
+:site_usage
+echo.
+echo Usage: ytimg-fix.bat site ^<domain or URL^>
+echo Example: ytimg-fix.bat site i.ytimg.com
+goto :done
+
+:run_ipv4
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -IPv4Only
+goto :done
+
+:run_ipv4_remove
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\ytimg-fix.ps1" -IPv4OnlyRemove
 goto :done
 
 :done
